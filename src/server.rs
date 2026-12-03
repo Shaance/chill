@@ -49,20 +49,22 @@ pub fn serve(root: &Path, pressure_enabled: bool) -> io::Result<()> {
     let listener = UnixListener::bind(socket)?;
     let (sender, receiver) = mpsc::channel();
     let sender = Arc::new(sender);
-    let pressure = if pressure_enabled {
-        let interval = Duration::from_millis(INTERVAL_MS);
-        let readings =
-            iter::once_with(move || host_memory::read(interval)).chain(iter::from_fn(move || {
-                thread::sleep(interval);
-                Some(host_memory::read(interval))
-            }));
-        start_pressure(&root, Arc::downgrade(&sender), readings).map(drop)
-    } else {
-        Ok(())
-    };
+    let pressure_sender = Arc::downgrade(&sender);
     start_ingress(
-        pressure,
-        move || listen(listener, sender),
+        || thread::Builder::new().spawn(move || listen(listener, sender)),
+        || {
+            if !pressure_enabled {
+                return Ok(());
+            }
+            let interval = Duration::from_millis(INTERVAL_MS);
+            let readings = iter::once_with(move || host_memory::read(interval)).chain(
+                iter::from_fn(move || {
+                    thread::sleep(interval);
+                    Some(host_memory::read(interval))
+                }),
+            );
+            start_pressure(&root, pressure_sender, readings).map(drop)
+        },
         io::stderr().lock(),
     )?;
     let error = scheduler.run(receiver).unwrap_err();
@@ -72,17 +74,18 @@ pub fn serve(root: &Path, pressure_enabled: bool) -> io::Result<()> {
 }
 
 fn start_ingress(
-    pressure: io::Result<()>,
-    ingress: impl FnOnce() + Send + 'static,
+    start_listener: impl FnOnce() -> io::Result<JoinHandle<()>>,
+    start_monitor: impl FnOnce() -> io::Result<()>,
     mut diagnostics: impl Write,
 ) -> io::Result<JoinHandle<()>> {
-    if pressure.is_err() {
+    let listener = start_listener()?;
+    if start_monitor().is_err() {
         let _ = writeln!(
             diagnostics,
             "chill: pressure monitor initialization failed (thread)"
         );
     }
-    thread::Builder::new().spawn(ingress)
+    Ok(listener)
 }
 
 fn start_pressure(
@@ -182,7 +185,7 @@ fn exchange(stream: UnixStream, scheduler: Sender<Mail>) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use std::{cell::Cell, os::unix::fs::PermissionsExt};
 
     use super::*;
     use crate::{
@@ -218,15 +221,23 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
         let mut diagnostics = Vec::new();
+        // Exhaust only the budget for these two initial launches. Ordinary
+        // connections can still get workers after the optional start fails.
+        let available = Cell::new(Some(()));
+        let take_slot = || {
+            available
+                .take()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "unavailable worker"))
+        };
         let ingress = start_ingress(
-            Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "unavailable worker",
-            )),
-            move || exchange(server, sender).unwrap(),
+            || {
+                take_slot()?;
+                thread::Builder::new().spawn(move || exchange(server, sender).unwrap())
+            },
+            take_slot,
             &mut diagnostics,
         )
-        .unwrap();
+        .expect("the optional observer took the required listener thread");
         assert_eq!(
             diagnostics,
             b"chill: pressure monitor initialization failed (thread)\n"
