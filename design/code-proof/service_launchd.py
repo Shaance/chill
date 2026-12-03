@@ -63,8 +63,10 @@ def cut_client(repo, scratch):
     replace_once(backend, command, prefix.replace('"', r'\"') + command)
     cut_binary = source / "cut-client"
     build(source).rename(cut_binary)
-    replace_once(backend, "<key>RunAtLoad</key><true/>",
-                 "<!-- next template --> <key>RunAtLoad</key><true/>")
+    # Match the escaped line ending in the Rust format string. The golden
+    # legacy plist in the Rust test uses a literal newline instead.
+    run_at_load = r"<key>RunAtLoad</key><true/>\n"
+    replace_once(backend, run_at_load, "<!-- next template --> " + run_at_load)
     return cut_binary, build(source)
 
 
