@@ -1,0 +1,20 @@
+name: Source first use
+
+on:
+  push:
+    branches: [verify/source-first-use]
+
+permissions:
+  contents: read
+
+jobs:
+  clean-macos:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the source archive and run the two-terminal demo
+        run: /usr/bin/python3 -I scripts/check-source-first-use.py "$GITHUB_WORKSPACE"
