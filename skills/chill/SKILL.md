@@ -1,0 +1,37 @@
+---
+name: chill
+description: Use Chill to queue a project's build on a shared Mac, inspect why it is waiting, or recover its original output and exit code when another agent takes over.
+---
+
+# Build with Chill
+
+Start in the project's usual build directory. If its build script already accepts a Chill key, pass the attempt's key to it. A script that only calls keyless `chill run` ties a queued request to the caller. For a build that must survive a chat closing, submit that script's underlying command with a key. Preserve any setup the script performs. Nesting two submissions to the same one-slot queue can leave the outer build waiting for itself.
+
+## Find the queue
+
+Use the queue recorded in the project instructions or previous handoff. Set `cli` to the absolute executable path and export the shared `CHILL_STATE_DIR`. Check `"$cli" status`. To locate an installed executable, use `command -v chill`. If you only have the source, run `cargo build --locked` from the Chill source directory and use its `target/debug/chill`. Building requires Rust 1.89 or newer, Cargo and a macOS C toolchain.
+
+For a first-time trial, choose one short, owner-private directory on this Mac and start `"$cli" serve` in a separate shell with that directory exported. Share both paths. Stop an owned trial server after accepted work finishes and keep the directory for replay. You can keep the Chill source path in the project notes for optional reference. The included `docs/usage.md` describes first-run setup.
+
+## Start a build another agent can collect
+
+For a new build, set `key` to a fresh absolute path in a private directory. Record the executable, queue directory and key path with the task **before submitting**. The CLI creates the key file. Reusing that file refers to the original build even if the sources change. Substitute the project's underlying non-interactive command for the Cargo example.
+
+```sh
+"$cli" submit --key-file "$key" -- cargo build --locked
+```
+
+`submit` prints a job ID when the queue accepts the request. Use `wait` to learn whether the build passed. If the submission reply is lost, check the original key in the same queue. If submission needs retrying, repeat it with the same key, working directory, arguments and environment.
+
+## Rejoin a build
+
+In a fresh shell, restore the three recorded paths. Export `CHILL_STATE_DIR`. If an upgrade replaced the recorded executable, point `cli` at the installed `chill` and keep the original queue and key. If the foreground trial server you own has stopped, restart `"$cli" serve` in a separate shell using that same directory. For a managed queue, check `"$cli" service status` and follow the owner's recovery procedure. On restart, Chill can report a previously queued job as abandoned. Report that outcome before starting another attempt.
+
+```sh
+"$cli" status --key-file "$key"
+"$cli" wait --key-file "$key"
+```
+
+A queued job advances when the slot opens. If your wait times out, rejoin the same job. Report the build's actual exit code and relevant output when retained. If capture has expired, `wait` exits 125. Report the recorded outcome from `status`. If asked to cancel, use `"$cli" cancel --key-file "$key"` for that job and check its outcome.
+
+If Chill reports an unknown launch outcome, preserve the key and show the held request to the queue owner. The “Recover a held slot” section of `docs/usage.md` in the Chill source tree describes the explicit recovery path. A timeout or an unknown outcome alone gives no evidence that the original build stopped.

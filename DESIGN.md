@@ -1,0 +1,55 @@
+# Design and verification plan
+
+This document records proposed boundaries and proof obligations. The roadmap starts with two independent callers using real builds. The [roadmap](docs/roadmap.md) tracks delivery gates, and the proof sections below link to checked-in evidence.
+
+## Start from the build journey
+
+The first design review should follow one build from submission to exit. Draw a second caller arriving while that build runs. Then disconnect the first caller immediately after launch, restart the coordinator, and ask which participant can still tell what happened.
+
+| Decision | Authority | Durable evidence needed |
+|---|---|---|
+| Is this a new request or a reconnect? | The caller creates and retains a stable identity before its first submission. One coordinator writer durably records it before spawn. | A reconnect after a timeout uses the original identity and returns the outcome or current state. An intentional second build gets a new identity, even with identical command text. |
+| May a submitted build start? | The coordinator serializes admission and records its reason. | A one-shot grant associated with the logical request. Initially there is one slot for optional heavy work. |
+| Did the build actually launch and finish? | The executor is responsible for consuming the grant and reporting the child outcome. This can be part of the same binary. | The recoverable association between the request and the execution, including explicit uncertainty if the OS effect cannot be established. |
+| Is capacity available again? | The coordinator checks the evidence. A developer can explicitly release a held slot when its execution owner is unavailable. | The durable decision identifies the exact attempt and records whether the coordinator verified release or the developer confirmed it. |
+| May a finished worker be released? | Herder controls release and resume for its own worker and rechecks the current attempt at the point of release. | The owner result and resume identity. The coordinator records the request, result and later host observation separately. |
+
+These are responsibilities, not a requirement to ship multiple processes or introduce a plugin framework. Begin with the least machinery that keeps each decision under one authority.
+
+Compare the same two builds running serially and concurrently before choosing an admission default. With two builds a limit of two and unrestricted execution give the same comparison. Record a quiet control, cache conditions, foreground measurement and an actionable threshold in advance. A build pair that finishes faster under overlap can still delay foreground work. A caller who can recover both output and status after losing contact has gained something even if admission makes no measurable speed difference.
+
+The first slice needs a bounded local decision history. Build output can contain secrets and has a separate owner-private lifetime. Keep the caller's environment and output out of the audit. If the coordinator disappears after an ambiguous submission, the caller can inspect or rejoin the original request. Automatically launching a replacement would invalidate the one-shot guarantee.
+
+## Recovering a held build slot
+
+M2 reconnects to a surviving build owner after an ordinary scheduler restart. It can automatically release the slot when evidence for the original attempt establishes that all covered work has stopped and that attempt can no longer start. A verified change of boot on the same Mac can establish that for local work that cannot restart itself. A missing heartbeat or a caller closing its terminal can trigger a fresh check.
+
+If the execution owner is unavailable and the slot remains held, show the blocked build and what the coordinator last observed. The action on that build reads **“I verified this build stopped. Release its slot.”** Explain that the next build may start immediately. The confirmation covers both a still-running build and a launch that might still be pending. The coordinator accepts the confirmation only for the unresolved attempt and the recovery prompt shown. If the supervisor reconnects, that prompt expires. A later loss of contact requires a fresh confirmation. It saves the attempt and the operator’s confirmation in the same durable decision that frees the slot. If the response is lost, the developer can repeat the confirmation and see the recorded decision. A delayed confirmation leaves a later slot holder alone. The coordinator supplies the attempt identity, so one confirmation is enough.
+
+The previous build keeps its original request ID. Its exit status stays unknown until an authentic result for that attempt is available. A late result can fill in that status while preserving the original release decision. The confirmation authorizes only the next admission. If the operator was mistaken, work from the two builds can overlap. That exception applies only to an explicit operator decision. The [recovery contract model](design/recovery-contract/README.md) checks this distinction. After restart, the executable holds an unresolved grant until it can reconcile with the original owner, verify a boot change, or persist a current operator confirmation.
+
+## What to learn from upstream
+
+For each mechanism under consideration, state the user failure it prevents and compare a native implementation, a narrow dependency, and leaving the behavior in its existing owner. Record the selected option and one reason to revisit it. For any actual source reuse, record its upstream revision, scope, license and notices before merging.
+
+| Source | Specific mechanism to inspect | Design question |
+|---|---|---|
+| Guardian | Pressure classification, explicit reasons and resistance to rapid threshold changes | What would change an admission decision, trigger a safe owner check on an empty queue, or explain why the service stayed quiet? |
+| AgentTaskScheduler | Shared command admission, peak-memory observations and result delivery | What is the smallest useful scheduler that preserves the caller's existing build behavior? |
+| Agent Meter | Per-session footprint, explicit session identifiers and shared or detached helpers | Which owner can attest to a resource's lifecycle? Report attribution confidence, watch for respawn and preserve unknown ownership. |
+| Herder | Completion evidence, report persistence and resumability | How can the coordinator request release while leaving the safety decision atomic inside Herder? |
+
+## Formal verification gates
+
+The [one-shot launch proof](design/launch-proof/README.md) checks an abstract per-key protocol by induction and reproduces a duplicate launch when a caller retries with a fresh key. The [two-request queue model](design/queue-proof/README.md) checks what happens to a competing build when the caller disconnects or the scheduler restarts. It also checks eventual start under stated evidence and fairness assumptions.
+
+The [Rust operation map and executable check](design/code-proof/README.md) connect those boundaries to the implementation. The [recorded results](design/code-proof/results.txt) include an actual daemon restart and a mutation that made the competing build overlap the unresolved one. The verification workflow runs the queue model and its negative controls with the pinned TLC JAR. Its macOS job checks the restart fence on the unmodified, mutated, and restored binary. The [queued cancellation check](design/queue-proof/README.md#explicit-cancellation-before-grant) covers a grant racing with an explicit withdrawal. The [attempt-owner checks](design/code-proof/attempt-owner-integration.md) cover authoritative recovery, running-job cancellation, and launch crash windows. The [sleep refinement](design/recovery-contract/README.md#bounded-suspend-and-reconnect) checks same-boot wake and distinguishes it from reboot. Natural Mac suspend and full wake on the combined build remain open. Use the [macOS field probe](design/code-proof/README.md#natural-macos-sleep-and-full-wake) to exercise that path on hardware.
+
+1. **M1, specify the failure.** A caller retries after losing the launch acknowledgement. The original build may already be running. Model the caller's resubmission as well as the service restart; an implementation that silently mints a fresh key on timeout could pass an internal deduplication check while launching twice.
+2. **M2, prove the safety claim.** Require a machine-checked inductive proof for one-shot consumption of launch authority over arbitrary request identities and protocol steps, under explicitly stated persistence and executor assumptions. TLA+ with TLAPS is a candidate for that safety proof. Model checking with TLC separately explores bounded competing callers, cancellation, process launch, restart and fairness cases. State the bounds and the premises under which a live, eligible queued job eventually starts.
+3. **Connect the proof to the executable.** A committed state transition and a macOS process spawn are two different effects. An ambiguous outcome never triggers an automatic relaunch. Under stated recovery and fairness assumptions it must either resolve or surface in the audit for an explicit decision. Map the boundary to real Rust functions, durable writes and executor behavior. Inject crashes on both sides of launch and acknowledgement. Remove a real guard in a disposable test change, show the verification workflow catching the defect, and restore the correct version. Preserve the counterexample in ordinary language.
+4. **M4, make the evidence public and reproducible.** Include the model, invariants, checked proof, version-pinned commands, code mapping, counterexample and verification CI result in the release. Record the source revision, bounds, assumptions and exclusions. Physical memory, macOS scheduling, and foreground response need measurements on a real Mac.
+5. **M5 and M6, extend the guarantees where behavior changes.** For Herder, check selection racing with resume or a new attempt. The owner must revalidate eligibility at release. For adaptive builds, prove concurrent admissions respect the configured reservation policy, then measure whether the estimates actually protect foreground responsiveness.
+6. **M7, account for each observed resource once.** When shared helpers feed a total, check the arithmetic over resource identities independently of the samples. Report uncertain identities and missing footprint explicitly. Measure sampling cost, identity quality and observed respawns on macOS.
+
+Optional authoring skills can help maintain the proofs. When available, use `create-formal-verification-skill` to set up a verification workflow around real code, `statechart` to explain a bounded result or counterexample, and `maintain-formal-verification-skill` when covered behavior changes. The checked-in commands run the proof and tests from a clean checkout. [TLA+ tools and TLC](https://github.com/tlaplus/tlaplus) · [TLA+ Proof System](https://proofs.tlapl.us/doc/web/content/Home.html)

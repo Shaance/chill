@@ -1,0 +1,49 @@
+Z3 4.13.4
+base: initial state violates invariant: unsat
+step: authorize_first violates invariant: unsat
+step: spawn_with_permit violates invariant: unsat
+step: crash violates invariant: unsat
+step: retry_or_reconnect violates invariant: unsat
+safety: invariant permits a duplicate grant or spawn: unsat
+stable retry after a lost response allows a second spawn: unsat
+negative control: reauthorizing on retry allows a second spawn: sat
+negative trace (grants, spawns): [(0, 0), (1, 0), (1, 1), (1, 1), (2, 1), (2, 2)]
+handoff base: initial state violates certificate: unsat
+handoff step: grant violates certificate: unsat
+handoff step: start_owner violates certificate: unsat
+handoff step: claim_directory violates certificate: unsat
+handoff step: ready violates certificate: unsat
+handoff step: write_go violates certificate: unsat
+handoff step: receive_go violates certificate: unsat
+handoff step: issuer_lost violates certificate: unsat
+handoff step: pre_go_eof violates certificate: unsat
+handoff step: owner_lost violates certificate: unsat
+handoff step: physical_start violates certificate: unsat
+handoff step: reject_pending_cancel violates certificate: unsat
+handoff step: join_launch violates certificate: unsat
+handoff step: cancel_running violates certificate: unsat
+handoff step: spawn_rejected violates certificate: unsat
+handoff step: complete violates certificate: unsat
+handoff step: publish violates certificate: unsat
+handoff step: observe_or_retry violates certificate: unsat
+handoff step: receipt adoption violates certificate: unsat
+handoff safety: certificate permits a safety violation: unsat
+handoff witness: pre-GO EOF proves no launch: sat
+handoff stable: losing issuer before exclusive claim cannot arm READY: unsat
+handoff witness: owner lost after GO write may have zero starts and no receipt: sat
+handoff witness: GO can be delivered after issuer loss; owner loss stays ambiguous: sat
+handoff witness: worker lost after physical start and before join has no receipt: sat
+handoff stable: an unjoined child cannot publish an original receipt: unsat
+handoff stable NoDeferredTerm: reject pending then join without a retry: unsat
+handoff witness: pending refusal preserves the original outcome and zero TERM: sat
+handoff witness: a fresh cancel after join can attempt TERM: sat
+handoff mutant NoDeferredTerm: rejected cancel is latched until join: sat
+handoff witness: definite rejection after GO records a spawn failure: sat
+handoff witness: exact receipt retains original outcome and both captures: sat
+handoff stable refuses a mismatched request ID receipt: unsat
+handoff stable refuses a mismatched nonce receipt: unsat
+handoff stable: retry/status cannot issue another GO: unsat
+handoff exclusive directory refuses a reconstructed channel: unsat
+handoff mutant StartRequiresGO: premature EOF treated as GO: sat
+handoff mutant AtMostOnePhysicalStart: replay reconstructs authority: sat
+handoff mutant ExactReceiptIdentity: adoption ignores nonce: sat

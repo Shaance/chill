@@ -1,0 +1,65 @@
+---
+title: "Two build requests share one slot"
+---
+stateDiagram-v2
+  state "Legend" as legend {
+    lg0: Breaks NoOverlappingWork
+    lg1: Path to the NoOverlappingWork bug
+  }
+  class lg0 breaks
+  class lg1 bugPath
+  s0: Both requests queued
+  s1: A has the grant
+  s2: A cannot launch, evidence pending
+  s3: A running, slot held
+  s4: A unresolved, slot empty
+  s5: A running, scheduler down
+  s6: A exited, evidence pending
+  s7: Owner evidence available
+  s8: B has the grant while A is unresolved
+  s9: B running
+  s10: B has the grant while A runs
+  s11: A resolved, slot free
+  s12: B finished
+  s13: Both builds running
+  s14: B has the grant
+  [*] --> s0
+  s0 --> s1: Record A's grant
+  s1 --> s2: Owner closes A's launch path
+  s1 --> s3: Start A
+  s1 --> s4: A's caller disconnects
+  s1 --> s5: Start A
+  s2 --> s7: Owner supplies evidence
+  s2 --> s4: A's caller disconnects
+  s3 --> s5: Scheduler crashes
+  s3 --> s6: A exits
+  s3 --> s4: A's caller disconnects
+  s4 --> s8: Record B's grant
+  s5 --> s3: Scheduler restarts
+  s5 --> s6: A exits
+  s5 --> s4: A's caller disconnects
+  s6 --> s7: Owner supplies evidence
+  s6 --> s4: A's caller disconnects
+  s7 --> s4: A's caller disconnects
+  s7 --> s11: Record evidence and free the slot
+  s8 --> s9: Start B
+  s8 --> s10: Start A
+  s4 --> s10: Record B's grant
+  s9 --> s12: B exits
+  s9 --> s13: Start A
+  s10 --> s13: Start B
+  s10 --> s8: A exits
+  s4 --> s11: Record evidence and free the slot
+  s11 --> s14: Record B's grant
+  s13 --> s12: B exits
+  s13 --> s9: A exits
+  s8 --> s14: Record evidence and free the slot
+  s14 --> s9: Start B
+  classDef breaks fill:#ffecee,stroke:#e72e3b,stroke-width:2.5px,color:#cd2834
+  class s0 bugPath
+  class s1 bugPath
+  class s4 bugPath
+  class s8 bugPath
+  class s10 bugPath
+  class s13 breaks
+  class s13 bugPath

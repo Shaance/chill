@@ -1,0 +1,10 @@
+# Working on Chill
+
+Before changing Rust code, trace a real caller through the affected decision. Identify who owns the request, permit, child, output and result at that point. Give each mutable fact one authority. Keep storage, process launch and owner-mediated release visible at the boundary where each effect happens.
+
+- Use Rust ownership to express a permit that can be consumed once. Use enums when each outcome requires different data. Prove cancellation, exit and resource release separately when they happen at different times. Choose a concrete type or function until a real caller or resource lifetime justifies more machinery.
+- Keep dependencies flowing toward the component that owns the decision. Split code when decisions have different owners or reasons to change. Explain why a large change belongs together or separate its responsibilities. Preserve covered behavior during structural changes and remove superseded paths once their callers have moved.
+- When available, use the Write Rust skill for every Rust implementation or review. Apply the engineering contract from Reduce Structural Complexity and the Maintainability Decomposition guidance when a file takes on a second responsibility. Contributors can use the rules above with ordinary Rust tooling.
+- At each milestone, review correctness, efficiency and reuse before starting the next. Check the exact changed revision with formatting, locked tests, Clippy and the real caller journey. Rerun relevant checks after corrections.
+- Check Verify on the current pull request and the separate push after merge. Follow failures through a fix or a verified green successor and record the exact run.
+- For state changes involving retry, concurrent admission, cancellation or worker release, identify the invariant and a change that would violate it. Keep runnable proofs, their assumptions and a failing example alongside the design. Map each modeled step to an implementation operation and test any assumptions at the real storage, process or owner boundary. Measure foreground latency, pressure and footprint on macOS.

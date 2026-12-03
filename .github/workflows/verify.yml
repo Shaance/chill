@@ -1,0 +1,92 @@
+name: Verify
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Probe owned process group lifetime
+        run: python3 -u design/code-proof/owned_group.py
+      - name: Check sleep evidence parser with synthetic records
+        run: python3 -B design/code-proof/sleep_wake.py parser
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - name: Verify restart recovery through the CLI
+        run: |
+          cargo build --locked
+          python3 design/code-proof/probe.py target/debug/chill
+      - name: Exercise cancellation write failures and daemon restart
+        run: python3 design/code-proof/cancellation_faults.py
+      - name: Verify admission pause, restart, and write faults
+        run: python3 -B design/code-proof/admission_pause.py target/debug/chill
+      - name: Verify rejected TERM delivery on Darwin
+        run: python3 -B design/code-proof/cancel_delivery.py target/debug/chill
+      - name: Verify owner READY, GO loss, and result reply through the CLI
+        run: python3 -B design/code-proof/launch_windows.py target/debug/chill
+      - name: Verify durability of an operator release across write failures
+        run: python3 -B design/code-proof/release_faults.py target/debug/chill
+      - name: Reproduce the replay defect and verify the restored binary
+        run: sh design/code-proof/check-mutant.sh
+      - name: Verify the real per-user LaunchAgent in the hosted GUI domain
+        env:
+          WC_PROOF_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          python3 -B design/code-proof/service_removal_model.py
+          python3 -B -u design/code-proof/service_launchd.py target/debug/chill
+
+  launch-proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: design/launch-proof
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Probe owned process group lifetime
+        working-directory: .
+        run: python3 -u design/code-proof/owned_group.py
+      - name: Verify Linux running cancellation and held-slot release
+        working-directory: .
+        run: |
+          cargo test --locked
+          cargo build --locked
+          python3 -B design/code-proof/admission_pause.py target/debug/chill
+          python3 -B design/code-proof/release_faults.py target/debug/chill
+          python3 -B design/code-proof/launch_windows.py target/debug/chill
+          python3 -B design/code-proof/linux_group_progress.py target/debug/chill
+      - name: Verify the induction and its negative control
+        run: |
+          python3 -m venv "$RUNNER_TEMP/solver"
+          "$RUNNER_TEMP/solver/bin/pip" install z3-solver==4.13.4.0
+          "$RUNNER_TEMP/solver/bin/python" -B check.py
+      - name: Check retained-key retries and reproduce the fresh-key counterexample
+        run: |
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          curl --fail --silent --show-error --location --output "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum --check
+          java -cp "$jar" tlc2.TLC -workers 1 -metadir "$RUNNER_TEMP/stable" -config stable.cfg LaunchRetry.tla
+          status=0
+          java -cp "$jar" tlc2.TLC -workers 1 -metadir "$RUNNER_TEMP/fresh" -config fresh-key.cfg LaunchRetry.tla > "$RUNNER_TEMP/fresh.log" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/fresh.log"
+          test "$status" -eq 12
+          grep -F 'Invariant AtMostOneLaunch is violated' "$RUNNER_TEMP/fresh.log"
+      - name: Check queue safety, conditional progress, and their negative controls
+        working-directory: design/queue-proof
+        run: TLA2TOOLS="$RUNNER_TEMP/tla2tools.jar" sh check.sh
+      - name: Check recovery, owned groups, and bounded sleep
+        working-directory: design/recovery-contract
+        run: TLA2TOOLS="$RUNNER_TEMP/tla2tools.jar" sh check.sh

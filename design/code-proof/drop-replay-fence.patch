@@ -1,0 +1,10 @@
+diff --git a/src/scheduler.rs b/src/scheduler.rs
+--- a/src/scheduler.rs
++++ b/src/scheduler.rs
+@@ -156,6 +156,5 @@
+             } else {
+                 let mut hold = Holder::new(id);
+                 Self::remember_contact(&mut hold, &record, observation)?;
+-                scheduler.holder = Some(hold);
+             }
+         }

@@ -1,0 +1,99 @@
+Historical results from earlier implementations. Run the commands in
+README.md for the current fixtures.
+
+Original single-slot replay drill for M1 with its locked dependencies
+macOS 27.0 (26A428) arm64, rustc 1.99.1, cargo 1.99.1, Python 3.15.0
+Built with cargo build --locked using the local dependency cache.
+
+Unmodified binary, probe exit 0
+PASS duplicate A records a start while the first A holds the lock
+PASS one daemon, A survives lost caller with durable grant, Q queued
+PASS A still launch-unknown, same-key retry leaves one start, Q abandoned
+PASS fresh B refused while orphan A is live
+PASS exactly one A start and no automatic regrant after A finishes
+
+Replay blocker removed in a disposable checkout, probe exit 1
+PASS duplicate A records a start while the first A holds the lock
+PASS one daemon, A survives lost caller with durable grant, Q queued
+PASS A still launch-unknown, same-key retry leaves one start, Q abandoned
+RuntimeError: fresh B started beside unresolved A; B observed overlap
+
+Patch reversed in the same checkout, probe exit 0
+PASS duplicate A records a start while the first A holds the lock
+PASS one daemon, A survives lost caller with durable grant, Q queued
+PASS A still launch-unknown, same-key retry leaves one start, Q abandoned
+PASS fresh B refused while orphan A is live
+PASS exactly one A start and no automatic regrant after A finishes
+
+The mutation runner reproduced these results from a shallow detached checkout
+and removed its temporary checkout and build output. The probe left no workload
+processes. An invalid patch failed before compilation and cleaned up. Moving
+the start marker back behind the lock while preserving the lock-ready signal
+made the probe's duplicate control fail before it started the daemon.
+
+Rust validation on the unmodified revision
+cargo fmt --check and cargo clippy --all-targets --locked -- -D warnings passed.
+cargo test --locked passed the unit test and all 7 integration tests.
+
+Abstract checks on the same revision
+TLC 2.19 JAR SHA-256 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+Z3 4.13.4 one-shot induction: refutations UNSAT; reauthorizing a spent key SAT.
+TLC launch retry: stable passed across 10 distinct states. The fresh-key mutant
+violated AtMostOneLaunch with 13 distinct states discovered at the first error.
+
+Queue configuration       TLC exit   Distinct states   Result
+safety.cfg                         0               120   Safety holds
+progress.cfg                       0               120   Conditional progress holds
+disconnect-mutant.cfg             12                74   Overlap after 5 actions
+restart-mutant.cfg                12                97   Overlap after 6 actions
+unfair-progress.cfg               13               120   Conditional progress fails
+The two overlap rows count states discovered before the first error.
+
+These are local results. The same mutation runner and five queue checks are
+wired into the workflow. Hosted CI results are separate.
+
+Historical launch-window drill on macOS before the attempt owner was added
+(disposable source instrumentation; current cuts are before-go, after-go,
+and lost-result)
+python3 -B design/code-proof/launch_windows.py target/debug/workstation-coordinator
+PASS duplicate A records a start while the first A holds the lock
+PASS before-spawn: 0 A launches, launch-unknown (slot blocked), three same-key retry pairs; B refused
+PASS after-spawn: 1 A launches, launch-unknown (slot blocked), three same-key retry pairs; B refused while A lived and after it finished
+PASS lost-result: 1 A launches, exited code=7, three same-key retry pairs; result streams and code replayed; B returned normally
+PASS replay mutant detected: fresh B started beside A after the OS spawn cut; B observed overlap
+PASS fixture daemons stopped, orphan process groups exited, scratch removed
+
+Historical sleep/wake drill on macOS 27 arm64 before the attempt-owner integration
+The stock binary was built with cargo build --locked --offline in a fresh
+temporary build directory. The socket checks ran
+outside the command sandbox because it denies private Unix socket binds.
+cargo fmt --check, locked offline Clippy and all 18 locked offline tests passed.
+
+The real negative control stopped only its disposable coordinator. A CLI
+status request stayed pending during the 1.518s pause and completed after
+SIGCONT. Elapsed time minus host uptime was -0.000006s (sampling noise).
+The frozen-uptime fault turned that pause into a candidate gap and the
+negative control rejected it. A and B returned exact fixture streams and
+codes 23 and 0; C stayed cancelled, returned 125 and never started.
+Idle capture stayed at 0 bytes. B started 0.148s after release and all
+terminal checks ended 0.265s after release. The coordinator was reaped,
+registered fixtures exited and temporary state was removed. A separate
+SIGTERM trial at queue readiness returned 130 and verified the same teardown.
+
+The synthetic power parser checks passed. A live pmset history read was
+available and contained no matching sleep or wake events. No natural sleep
+trial was armed by this workstream. Hardware admission remains open.
+
+Independent sleep harness recheck against the same pre-integration binary
+Verified the positive and rejecting parser cases, including an offset jump
+that returns to baseline and a regressing uptime counter. The real SIGSTOP
+control delayed status 1.509s; measured suspend gap was 0.000001s. Frozen
+uptime was rejected. A/B output and cancel checks passed; B started 0.106s
+after release. State and all registered fixture processes were removed.
+
+A read-only snapshot of the newer attempt-owner binary also passed the
+no-sleep and SIGTERM controls. The receipt can replace the scheduler's
+start observation with the earlier original workload start. The audit
+check now permits that ordering. Simulated awake-time traces exercised a
+one-hour sleep across the observation deadline, a darkwake-only timeout,
+a resleep followed by a full wake, and a stopped-process interval.

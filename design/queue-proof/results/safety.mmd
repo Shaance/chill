@@ -1,0 +1,30 @@
+---
+title: "Two build requests share one slot"
+---
+stateDiagram-v2
+  s0: Both requests queued
+  s1: A has the grant
+  s2: A cannot launch, evidence pending
+  s3: A running, slot held
+  s4: A running, scheduler down
+  s5: A exited, evidence pending
+  s6: Owner evidence available
+  s7: A resolved, slot free
+  s8: B has the grant
+  s9: B running
+  s10: B finished
+  [*] --> s0
+  s0 --> s1: Record A's grant
+  s1 --> s2: Owner closes A's launch path
+  s1 --> s3: Start A
+  s1 --> s4: Start A
+  s2 --> s6: Owner supplies evidence
+  s3 --> s4: Scheduler crashes
+  s3 --> s5: A exits
+  s4 --> s3: Scheduler restarts
+  s4 --> s5: A exits
+  s5 --> s6: Owner supplies evidence
+  s6 --> s7: Record evidence and free the slot
+  s7 --> s8: Record B's grant
+  s8 --> s9: Start B
+  s9 --> s10: B exits
