@@ -17,6 +17,109 @@ use std::{
 const BIN: &str = env!("CARGO_BIN_EXE_chill");
 const ENV: &str = "CHILL_STATE_DIR";
 
+#[test]
+fn pressure_report_is_opt_in_and_historical() {
+    let mut fixture = Fixture::new();
+    let report_path = fixture.path("pressure/monitor.json");
+    assert!(!report_path.exists());
+    fixture.submit("pressure-existing", "printf existing");
+    assert_eq!(
+        successful_text(fixture.wait("pressure-existing")),
+        "existing"
+    );
+    fixture.stop();
+    let read_report = || {
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report_path).unwrap()).unwrap();
+        report
+    };
+    let option = ["--experimental-pressure-monitor"];
+    fixture.start_with_args(Path::new(BIN), &option);
+    until(|| report_path.is_file());
+    let report = read_report();
+    assert_eq!(report["basis"], "historical_observation");
+    assert_eq!(report["verified_present_health"], false);
+    assert!(
+        successful_text(fixture.command().arg("status").output().unwrap())
+            .trim()
+            .is_empty()
+    );
+    fixture.stop();
+    let persisted = fs::read(&report_path).unwrap();
+    assert_eq!(read_report()["verified_present_health"], false);
+    let interrupted_write = fixture.path("pressure/.record-a8B32f");
+    fs::write(&interrupted_write, b"incomplete observations").unwrap();
+    let unrelated = fixture.path("pressure/.record-interrupted");
+    fs::write(&unrelated, b"unrelated file").unwrap();
+    let link = fixture.path("pressure/.record-Xy987z");
+    std::os::unix::fs::symlink(&unrelated, &link).unwrap();
+    let directory = fixture.path("pressure/.record-Cd456e");
+    fs::create_dir(&directory).unwrap();
+
+    fixture.start();
+    assert_eq!(
+        successful_text(fixture.wait("pressure-existing")),
+        "existing"
+    );
+    fixture.stop();
+    assert_eq!(fs::read(&report_path).unwrap(), persisted);
+    assert_eq!(
+        fs::read(&interrupted_write).unwrap(),
+        b"incomplete observations"
+    );
+
+    fixture.start_with_args(Path::new(BIN), &option);
+    until(|| read_report()["monitor_epoch"] != report["monitor_epoch"]);
+    assert!(
+        !interrupted_write.exists(),
+        "monitored restart kept an abandoned staging file"
+    );
+    assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated file");
+    assert_eq!(fs::read_link(&link).unwrap(), unrelated);
+    assert!(directory.is_dir());
+    let restarted_report = read_report();
+    assert_eq!(restarted_report["verified_present_health"], false);
+    assert_eq!(restarted_report["events"][0], report["events"][0]);
+    assert_eq!(
+        successful_text(fixture.wait("pressure-existing")),
+        "existing"
+    );
+}
+
+#[test]
+fn pressure_init_failure_emits_one_sanitized_diagnostic_and_serves_queue() {
+    let mut fixture = Fixture::stopped();
+    let invalid_path = fixture.path("pressure");
+    fs::write(&invalid_path, b"not a report directory").unwrap();
+    let stderr = fixture.path("stderr.log");
+    fixture.daemon = Some(
+        fixture
+            .command()
+            .args(["serve", "--experimental-pressure-monitor"])
+            .stderr(fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    until(|| UnixStream::connect(fixture.path("control.sock")).is_ok());
+
+    fixture.submit("after-monitor-failure", "printf surviving");
+    assert_eq!(
+        successful_text(fixture.wait("after-monitor-failure")),
+        "surviving"
+    );
+    let message = "chill: pressure monitor initialization failed (directory)\n";
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fs::metadata(&stderr).unwrap().len() == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        fs::read_to_string(&stderr).unwrap(),
+        message,
+        "expected one sanitized initialization diagnostic"
+    );
+    assert!(!fixture.path("pressure/monitor.json").exists());
+}
+
 struct Fixture {
     root: tempfile::TempDir,
     daemon: Option<Child>,
@@ -59,8 +162,18 @@ impl Fixture {
     }
 
     fn start_with(&mut self, binary: &Path) {
+        self.start_with_args(binary, &[]);
+    }
+
+    fn start_with_args(&mut self, binary: &Path, args: &[&str]) {
         assert!(self.daemon.is_none());
-        self.daemon = Some(self.command_with(binary).arg("serve").spawn().unwrap());
+        self.daemon = Some(
+            self.command_with(binary)
+                .arg("serve")
+                .args(args)
+                .spawn()
+                .unwrap(),
+        );
         until(|| {
             assert!(
                 self.daemon.as_mut().unwrap().try_wait().unwrap().is_none(),

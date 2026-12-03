@@ -2,6 +2,9 @@ mod caller;
 mod client;
 mod execution;
 mod history;
+mod host_memory;
+mod pressure_monitor;
+mod pressure_report;
 mod protocol;
 mod recovery;
 mod scheduler;
@@ -15,6 +18,7 @@ use std::{env, io, path::PathBuf, process};
 const STATE_DIR: &str = "CHILL_STATE_DIR";
 const LEGACY_STATE_DIR: &str = "WORKSTATION_COORDINATOR_STATE_DIR";
 const USAGE: &str = "chill serve
+chill serve --experimental-pressure-monitor
 chill service pause|resume|status (macOS also supports install|remove)
 chill submit|run (--key-file PATH | --key ID) [--owner LABEL] -- COMMAND [ARG ...]
 chill run -- COMMAND [ARG ...]
@@ -76,7 +80,13 @@ fn dispatch() -> io::Result<i32> {
     };
     let args = args.collect::<Vec<_>>();
     match command.as_deref().and_then(|value| value.to_str()) {
-        Some("serve") if args.is_empty() => server::serve(&root).map(|()| 0),
+        Some("serve") => match args.as_slice() {
+            [] => server::serve(&root, false).map(|()| 0),
+            [option] if option == "--experimental-pressure-monitor" => {
+                server::serve(&root, true).map(|()| 0)
+            }
+            _ => Err(invalid(USAGE)),
+        },
         #[cfg(target_os = "macos")]
         Some("service") => service::handle(&root, &args),
         #[cfg(not(target_os = "macos"))]

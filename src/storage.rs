@@ -12,6 +12,7 @@ use std::{
 
 const RELEASE_INTENT: &str = "release-intent";
 const ADMISSION: &str = "admission";
+pub const STAGING_PREFIX: &str = ".record-";
 
 #[derive(Serialize, Deserialize)]
 pub struct Record {
@@ -231,7 +232,7 @@ pub fn read_record(root: &Path, id: &str) -> io::Result<Option<Record>> {
 
 pub fn replace(directory: &File, path: &Path, data: &[u8]) -> io::Result<()> {
     let mut temp = tempfile::Builder::new()
-        .prefix(".record-")
+        .prefix(STAGING_PREFIX)
         .tempfile_in(path.parent().expect("record path has a parent"))?;
     temp.write_all(data)?;
     temp.as_file().sync_all()?;

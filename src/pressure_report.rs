@@ -1,0 +1,236 @@
+use std::{
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{self, Read},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use crate::{
+    host_memory::Sample,
+    pressure_monitor::{Monitor, QueueCounts},
+    storage::{STAGING_PREFIX, private_dir, random, replace},
+};
+
+pub const REPORT_PATH: &str = "pressure/monitor.json";
+const REPORT_LIMIT: u64 = 512 * 1024;
+const HEARTBEAT: Duration = Duration::from_secs(60);
+
+fn reclaim_staging(report_directory: &Path, directory: &File) -> io::Result<()> {
+    let mut removed = false;
+    for entry in fs::read_dir(report_directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        // The pinned tempfile builder appends six ASCII alphanumeric bytes.
+        let matching_name = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(STAGING_PREFIX))
+            .is_some_and(|tail| {
+                tail.len() == 6 && tail.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            });
+        if !matching_name || !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(opened) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        else {
+            continue;
+        };
+        let actual = opened.metadata()?;
+        let named = fs::symlink_metadata(&path)?;
+        if actual.is_file()
+            && named.is_file()
+            && (actual.dev(), actual.ino()) == (named.dev(), named.ino())
+        {
+            fs::remove_file(path)?;
+            removed = true;
+        }
+    }
+    if removed {
+        directory.sync_all()?;
+    }
+    Ok(())
+}
+
+fn previous_report(path: &Path) -> Option<Vec<u8>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(Vec::new()),
+    };
+    let mut bytes = Vec::new();
+    if file.metadata().is_ok_and(|metadata| metadata.is_file())
+        && file.take(REPORT_LIMIT + 1).read_to_end(&mut bytes).is_ok()
+        && bytes.len() as u64 <= REPORT_LIMIT
+    {
+        Some(bytes)
+    } else {
+        Some(Vec::new())
+    }
+}
+
+fn initialize(root: &Path) -> Result<(PathBuf, File, String), &'static str> {
+    let path = root.join(REPORT_PATH);
+    let report_directory = path
+        .parent()
+        .expect("pressure report has a parent directory");
+    match DirBuilder::new().mode(0o700).create(report_directory) {
+        Ok(()) => File::open(root)
+            .map_err(|_| "open")?
+            .sync_all()
+            .map_err(|_| "directory")?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err("directory"),
+    }
+    if !fs::symlink_metadata(report_directory)
+        .map_err(|_| "directory")?
+        .is_dir()
+    {
+        return Err("directory");
+    }
+    private_dir(report_directory).map_err(|_| "directory")?;
+    let directory = File::open(report_directory).map_err(|_| "open")?;
+    reclaim_staging(report_directory, &directory).map_err(|_| "directory")?;
+    let epoch = format!(
+        "{:032x}",
+        u128::from_be_bytes(random().map_err(|_| "entropy")?)
+    );
+    Ok((path, directory, epoch))
+}
+
+pub fn run(
+    root: &Path,
+    readings: impl Iterator<Item = Sample>,
+    queue: impl Fn() -> Option<QueueCounts>,
+) -> io::Result<()> {
+    let (path, directory, epoch) = match initialize(root) {
+        Ok(report) => report,
+        Err(category) => {
+            eprintln!("chill: pressure monitor initialization failed ({category})");
+            return Ok(());
+        }
+    };
+    let previous = previous_report(&path);
+    let mut readings = readings.peekable();
+    let Some(first) = readings.peek() else {
+        return Ok(());
+    };
+    let mut monitor = Monitor::new(epoch, first.sampled_unix_ms, previous.as_deref());
+    let mut last_published: Option<Instant> = None;
+    for reading in readings {
+        monitor.observe(reading, &queue);
+        if monitor.dirty() || last_published.is_none_or(|last| last.elapsed() >= HEARTBEAT) {
+            let bytes = monitor.encode()?;
+            // A failed write leaves the preceding observation historical.
+            // Retry at the next scheduled sample, without an extra log or wake.
+            if replace(&directory, &path, &bytes).is_ok() {
+                monitor.mark_published();
+                last_published = Some(Instant::now());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt, fs::symlink},
+        sync::mpsc,
+        thread,
+    };
+
+    use super::*;
+    use crate::{
+        execution::now_ms,
+        host_memory::{ClockStamp, Level, SwapCounters},
+    };
+
+    #[test]
+    fn pressure_delayed_consumer_retains_capture_time() {
+        let root = tempfile::tempdir().unwrap();
+        let consumed_ms = now_ms();
+        let capture_ms = consumed_ms - 120_000;
+        let samples = (0..6).map(|index| Sample {
+            level: Some(Level::Warning),
+            clock: Ok(ClockStamp::from_micros(
+                index * 4_000_000,
+                index * 4_000_000,
+            )),
+            sampled_unix_ms: capture_ms + index * 4_000,
+            swap: Some(SwapCounters {
+                page_bytes: 16_384,
+                in_pages: 0,
+                out_pages: index * 1024,
+            }),
+        });
+        run(root.path(), samples, || {
+            Some(QueueCounts { held: 0, queued: 0 })
+        })
+        .unwrap();
+        let bytes = fs::read(root.path().join(REPORT_PATH)).unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let last = report["last_sample"]["sampled_unix_ms"].as_u64().unwrap();
+        assert_eq!(
+            last,
+            capture_ms + 20_000,
+            "delayed evidence was stamped at report time"
+        );
+        assert!(consumed_ms.saturating_sub(last) > HEARTBEAT.as_millis() as u64);
+        assert_eq!(report["verified_present_health"], false);
+        assert_eq!(report["monitor_epoch_unix_ms"], capture_ms);
+        let events = report["events"].as_array().unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|item| item["epoch_unix_ms"] == capture_ms)
+        );
+        let decision = &events
+            .iter()
+            .find(|item| item["event"]["kind"] == "dry_decision")
+            .unwrap()["event"];
+        assert_eq!(
+            decision["entry_confirmed"]["sampled_unix_ms"],
+            capture_ms + 16_000
+        );
+        assert_eq!(
+            decision["decision_sample"]["sampled_unix_ms"],
+            capture_ms + 16_000
+        );
+        assert_eq!(
+            decision["next_comparable"]["observation"]["sampled_unix_ms"],
+            last
+        );
+    }
+
+    #[test]
+    fn pressure_retention_reads_only_regular_non_symlink_files() {
+        let root = tempfile::tempdir().unwrap();
+        let unrelated = root.path().join("unrelated");
+        fs::write(&unrelated, b"unrelated contents").unwrap();
+        let report = root.path().join("monitor.json");
+        assert_eq!(previous_report(&report), None);
+        symlink(&unrelated, &report).unwrap();
+        assert_eq!(previous_report(&report), Some(Vec::new()));
+        fs::remove_file(&report).unwrap();
+
+        let fifo = CString::new(report.as_os_str().as_bytes()).unwrap();
+        // SAFETY: fifo points to a valid NUL-terminated path in the fixture.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (send, receive) = mpsc::channel();
+        let reader = thread::spawn(move || send.send(previous_report(&report)).unwrap());
+        assert_eq!(
+            receive.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Some(Vec::new())
+        );
+        reader.join().unwrap();
+    }
+}

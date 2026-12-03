@@ -18,6 +18,46 @@ requires an explicit directory. If a shell still exports
 `WORKSTATION_COORDINATOR_STATE_DIR`, the two settings must point to the same queue.
 Older scripts can keep using the earlier variable by itself.
 
+## Try the experimental macOS pressure monitor
+
+Use a disposable queue and leave it empty. Run these commands from the
+repository root.
+
+```sh
+cargo build --locked
+export CHILL_STATE_DIR="$(mktemp -d /tmp/chill.pressure.XXXXXX)"
+printf '%s\n' "$CHILL_STATE_DIR/pressure/monitor.json"
+./target/debug/chill serve --experimental-pressure-monitor
+```
+
+Read the printed JSON path in another terminal. Stop the trial with Ctrl-C.
+Ordinary `chill serve` leaves the monitor off. The report keeps up to 64 events
+and contains host pressure levels, swap-in and swap-out rates, and queue counts
+for a dry decision. It is local and records no job identifiers, owner labels,
+notifications, or cleanup actions.
+
+Every report is a historical observation with `verified_present_health: false`.
+`last_sample` has the wall-clock capture time and the monotonic sample time when
+available. Report refresh does not advance those times. Healthy operation
+refreshes the file about once a minute.
+Missing or old reports, including ones left after the daemon stops, give no
+current health reading. A new monitor start creates a new epoch.
+The epoch timestamp is the first capture's wall-clock time.
+Retained events are owner-private historical data and are unauthenticated.
+
+The monitor aims to sample every four seconds. Paging comparisons require two
+compatible samples no more than twelve seconds apart. Missing or incompatible
+samples interrupt the evidence streak. A capture that appears to span sleep or
+takes at least one sample interval cannot seed a paging comparison. An interval
+between captures that appears to span sleep also breaks the streak. Both checks
+allow up to one millisecond of clock-read skew. An episode opens after four consecutive
+comparable warning or critical readings if at least two of their three internal
+intervals reach 1 MiB/s in either swap direction. Five consecutive comparable
+normal readings with four quiet internal intervals close it. An episode can
+record one dry decision when the live queue reports zero held and queued jobs.
+These experimental values are development defaults. An epoch or dry decision
+does not authorize any action.
+
 ## Opt a project build into the queue
 
 Put `chill` on `PATH` and give the terminal, Claude Code,
