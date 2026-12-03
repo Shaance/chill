@@ -186,9 +186,10 @@ mod tests {
 
     use super::*;
     use crate::{
+        execution::attempt_owner::{AttemptResult, Control, ControlReply, Identity},
         host_memory::{ClockStamp, Level, SwapCounters},
-        protocol::{Invocation, Phase, Recovery},
-        storage::Record,
+        protocol::{Invocation, Phase},
+        storage::{self, Record},
     };
 
     fn warning_sample(index: u64) -> Sample {
@@ -301,8 +302,42 @@ mod tests {
         let storage = Storage::lock(root.path()).unwrap();
         let held = "a".repeat(32);
         let queued = "b".repeat(32);
-        // Replay a durable unresolved grant so the real scheduler holds the
-        // slot without starting a child in the test process.
+        let identity = Identity {
+            id: held.clone(),
+            nonce: [7; 16],
+        };
+        let attempt = root.path().join(&identity.id);
+        fs::create_dir(&attempt).unwrap();
+        let owner = UnixListener::bind(identity.socket(root.path())).unwrap();
+        let owner_identity = Identity {
+            id: held.clone(),
+            nonce: identity.nonce,
+        };
+        owner.set_nonblocking(true).unwrap();
+        let (stop, stopping) = mpsc::channel();
+        let owner_worker = thread::spawn(move || {
+            // A nonce-matched owner finishing an already-admitted grant
+            // allows new work to queue without launching a subprocess here.
+            while matches!(stopping.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                let (mut stream, _) = match owner.accept() {
+                    Ok(peer) => peer,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(error) => panic!("fixture owner accept failed: {error}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let (request, control): (Identity, Control) =
+                    read_frame(&mut BufReader::new(&mut stream)).unwrap();
+                assert_eq!(request, owner_identity);
+                assert!(matches!(control, Control::Status));
+                send_frame(&mut stream, &(&owner_identity, ControlReply::Finishing)).unwrap();
+            }
+        });
         storage
             .write(
                 &held,
@@ -314,7 +349,7 @@ mod tests {
                     boot: None,
                     release: None,
                     release_boot: None,
-                    nonce: None,
+                    nonce: Some(identity.nonce),
                 },
             )
             .unwrap();
@@ -348,7 +383,7 @@ mod tests {
         ));
         assert!(
             matches!(request(Request::Active), Reply::Active(jobs) if matches!(
-                jobs.as_slice(), [(a, Status::LaunchUnknown, _), (b, Status::Queued, _)] if a == &held && b == &queued
+                jobs.as_slice(), [(a, Status::OwnerPending, _), (b, Status::Queued, _)] if a == &held && b == &queued
             ))
         );
 
@@ -387,21 +422,26 @@ mod tests {
                 ..
             }
         ));
-        let Reply::Job {
-            recovery: Some(Recovery::Offer(offer)),
-            ..
-        } = request(Request::Observe {
-            id: held.clone(),
-            output: false,
-        })
-        else {
-            panic!("unresolved grant did not offer operator release")
-        };
+        let receipt = serde_json::to_vec(&(&identity, AttemptResult::NotLaunched)).unwrap();
+        storage::replace(
+            &fs::File::open(&attempt).unwrap(),
+            &attempt.join("receipt"),
+            &receipt,
+        )
+        .unwrap();
         assert!(matches!(
-            request(Request::Release { id: held, offer }),
-            Reply::Job { .. }
+            request(Request::Observe {
+                id: held,
+                output: false
+            }),
+            Reply::Job {
+                status: Status::Abandoned,
+                ..
+            }
         ));
         assert!(matches!(request(Request::Active), Reply::Active(jobs) if jobs.is_empty()));
+        stop.send(()).unwrap();
+        owner_worker.join().unwrap();
         drained.send(()).unwrap();
         monitor.join().unwrap().unwrap();
         drop(sender);
