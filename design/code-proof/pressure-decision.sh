@@ -23,6 +23,11 @@ rounding=host_memory::tests::pressure_awake_rounding_does_not_invalidate_capture
 tolerance=host_memory::tests::pressure_detects_sleep_and_bounds_clock_skew
 bridge=pressure_monitor::tests::pressure_sleep_between_samples_cannot_bridge_a_streak
 diagnostic=pressure_init_failure_emits_one_sanitized_diagnostic_and_serves_queue
+queue_counts=server::tests::pressure_defers_decision_until_the_scheduler_queue_is_empty
+clock_order=host_memory::tests::pressure_clock_read_order_cannot_mask_sleep
+uncertainty=host_memory::tests::pressure_ambiguous_sleep_and_outer_capture_limit_are_rejected
+exact_tolerance=host_memory::tests::pressure_clock_rejects_fractional_excess_suspend
+rollback=pressure_monitor::tests::pressure_counter_rollback_cannot_seed_until_the_trusted_floor_returns
 
 matches_mutant_failure() {
     grep -Fxq "test $1 ... FAILED" "$scratch/test.log" || return 1
@@ -64,7 +69,11 @@ run_case() {
 
 cd "$root"
 for name in "$decision" "$exploration" "$mailbox" "$namespace" "$split" "$reclaim" "$capture_time" \
-    "$rounding" "$tolerance" "$bridge" "$diagnostic" \
+    "$rounding" "$tolerance" "$bridge" "$diagnostic" "$queue_counts" "$clock_order" \
+    "$uncertainty" "$exact_tolerance" "$rollback" \
+    host_memory::tests::pressure_rejects_invalid_clock_order_and_timebase \
+    pressure_monitor::tests::pressure_clock_rollback_or_duplicate_requires_a_new_baseline \
+    server::tests::pressure_thread_start_failure_reports_once_and_queue_responds \
     pressure_monitor::tests::pressure_restart_marks_old_pending_observation_and_restarts_evidence \
     pressure_monitor::tests::pressure_streaks_require_comparable_and_quiet_windows \
     pressure_monitor::tests::pressure_discards_retained_unexpected_action_or_identity \
@@ -72,6 +81,9 @@ for name in "$decision" "$exploration" "$mailbox" "$namespace" "$split" "$reclai
     run_case "$name" 0 "test $name ... ok"
 done
 
+# Integration tests can link target/debug/chill. Keep every mutant binary out
+# of the target used by the stock build and positive tests.
+export CARGO_TARGET_DIR="$scratch/mutant-target"
 mkdir "$scratch/source"
 cp Cargo.toml Cargo.lock "$scratch/source/"
 cp -R src "$scratch/source/"
@@ -129,10 +141,10 @@ from pathlib import Path
 
 source = Path("src/host_memory.rs")
 original = source.read_bytes()
-before = b"let elapsed_ns = end.elapsed_ns_since(start?)?;"
+before = b"    end.check_window(start)?;\n"
 if original.count(before) != 1:
     raise SystemExit("Could not identify the suspended-capture guard")
-source.write_bytes(original.replace(before, b"let elapsed_ns = 0;", 1))
+source.write_bytes(original.replace(before, b"", 1))
 PY
 run_case "$split" 101 'sleep-spanning capture was not rejected'
 cp "$root/src/host_memory.rs" src/host_memory.rs
@@ -166,17 +178,17 @@ PY
 run_case "$capture_time" 101 'delayed evidence was stamped at report time'
 cp "$root/src/pressure_report.rs" src/pressure_report.rs
 
-for mutant in M7a M7b M8 M9; do
+for mutant in M7a M7b M8 M9 M10 M11 M12 M13 M14; do
     python3 - "$mutant" <<'PY'
 from pathlib import Path
 import sys
 
-predicate = b"if self.timebase.nanos(continuous.saturating_sub(awake)) > 1_000_000 {"
 mutations = {
-    "M7a": ("host_memory", predicate,
-        b"if self.timebase.nanos(self.continuous_ticks) - self.timebase.nanos(earlier.continuous_ticks)"
-        b" > self.timebase.nanos(self.awake_ticks) - self.timebase.nanos(earlier.awake_ticks) {"),
-    "M7b": ("host_memory", predicate, predicate.replace(b"1_000_000", b"u128::MAX")),
+    "M7a": ("host_memory", b"if timebase.exceeds_ns(least_suspend, MAX_SUSPEND_NS) {",
+        b"if timebase.nanos(self.continuous_after) - timebase.nanos(earlier.continuous_after)"
+        b" > timebase.nanos(self.awake_ticks) - timebase.nanos(earlier.awake_ticks) {"),
+    "M7b": ("host_memory", b"const MAX_SUSPEND_NS: u128 = 1_000_000;",
+        b"const MAX_SUSPEND_NS: u128 = u64::MAX as u128;"),
     "M8": ("pressure_monitor",
         b"let interval_ns = end.elapsed_ns_since(start).map_err(|error| match error {\n"
         b"            CaptureError::Suspended => Gap::InterSampleSuspended,\n"
@@ -184,6 +196,18 @@ mutations = {
         b"let interval_ns = u128::from(end.mono_us().unwrap() - start.mono_us().unwrap()) * 1_000;"),
     "M9": ("pressure_report",
         b'            eprintln!("chill: pressure monitor initialization failed ({category})");\n', b""),
+    "M10": ("server", b"held: jobs.len() - queued,\n                queued,",
+        b"held: 0,\n                queued: 0,"),
+    "M11": ("host_memory",
+        b"let continuous_before = continuous();\n    let awake_ticks = awake();\n"
+        b"    let continuous_after = continuous();",
+        b"let awake_ticks = awake();\n    let _ = continuous();\n"
+        b"    let continuous_after = continuous();\n    let continuous_before = continuous_after;"),
+    "M12": ("host_memory", b"if timebase.exceeds_ns(most_suspend, MAX_SUSPEND_NS) {", b"if false {"),
+    "M13": ("host_memory", b"ticks * u128::from(self.numer) > limit_ns * u128::from(self.denom)",
+        b"ticks * u128::from(self.numer) / u128::from(self.denom) > limit_ns"),
+    "M14": ("pressure_monitor", b"self.baseline = Some(Baseline::Quarantined(floor));",
+        b"self.baseline = Some(Baseline::Ready(sample));"),
 }
 module, before, after = mutations[sys.argv[1]]
 source = Path("src", module + ".rs")
@@ -197,7 +221,13 @@ PY
         M7b) run_case "$tolerance" 101 'one second of sleep was accepted';;
         M8) run_case "$bridge" 101 'sleep between samples was treated as a comparable window';;
         M9) run_case "$diagnostic" 101 'expected one sanitized initialization diagnostic';;
+        M10) run_case "$queue_counts" 101 'the pressure observer treated held and queued work as empty';;
+        M11) run_case "$clock_order" 101 'late continuous reading hid a sleep-spanning capture';;
+        M12) run_case "$uncertainty" 101 'ambiguous suspension was treated as comparable';;
+        M13) run_case "$exact_tolerance" 101 'fractional duration beyond the limit was accepted';;
+        M14) run_case "$rollback" 101 'regressed counters replaced the trusted floor';;
     esac
-    cp "$root/src/host_memory.rs" "$root/src/pressure_monitor.rs" "$root/src/pressure_report.rs" src/
+    cp "$root/src/host_memory.rs" "$root/src/pressure_monitor.rs" "$root/src/pressure_report.rs" \
+        "$root/src/server.rs" src/
 done
 diff -r src "$root/src"

@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use crate::host_memory::{CaptureError, Level, Sample};
+use crate::host_memory::{CaptureError, ClockStamp, Level, Sample, SwapCounters};
 
 pub const INTERVAL_MS: u64 = 4_000;
 pub const MAX_WINDOW_US: u64 = 12_000_000;
@@ -27,7 +27,8 @@ enum Gap {
     ClockRollbackOrDuplicate,
     PageSizeChanged,
     CounterRollback,
-    Gap,
+    #[serde(rename = "gap")]
+    StaleInterval,
 }
 
 impl From<CaptureError> for Gap {
@@ -38,6 +39,45 @@ impl From<CaptureError> for Gap {
             CaptureError::Suspended => Self::CaptureSuspended,
             CaptureError::TooLong => Self::CaptureTooLong,
         }
+    }
+}
+
+// Only a ready sample can contribute to a rate. A quarantined sample is
+// the last trusted floor, retained across missing and regressed observations.
+#[derive(Clone, Copy)]
+enum Baseline {
+    Ready(Sample),
+    Quarantined(Sample),
+}
+
+struct SamplePair {
+    start: ClockStamp,
+    end: ClockStamp,
+    old: SwapCounters,
+    new: SwapCounters,
+}
+
+impl SamplePair {
+    fn checked(previous: Sample, current: Sample) -> Result<Self, Gap> {
+        let start = previous.clock?;
+        let end = current.clock?;
+        end.require_newer_than(start)?;
+        let (old, new) = previous
+            .swap
+            .zip(current.swap)
+            .ok_or(Gap::MissingCounters)?;
+        if old.page_bytes != new.page_bytes {
+            return Err(Gap::PageSizeChanged);
+        }
+        if new.in_pages < old.in_pages || new.out_pages < old.out_pages {
+            return Err(Gap::CounterRollback);
+        }
+        Ok(Self {
+            start,
+            end,
+            old,
+            new,
+        })
     }
 }
 
@@ -58,36 +98,24 @@ enum Paging {
 }
 
 impl Paging {
-    fn between(previous: Option<Sample>, current: Sample) -> Result<Self, Gap> {
-        let end = current.clock?;
-        let previous = previous.ok_or(Gap::FirstSample)?;
-        let start = previous.clock?;
+    fn between(
+        SamplePair {
+            start,
+            end,
+            old,
+            new,
+        }: SamplePair,
+    ) -> Result<Self, Gap> {
         let interval_ns = end.elapsed_ns_since(start).map_err(|error| match error {
             CaptureError::Suspended => Gap::InterSampleSuspended,
             other => other.into(),
         })?;
         if interval_ns > u128::from(MAX_WINDOW_US) * 1_000 {
-            return Err(Gap::Gap);
+            return Err(Gap::StaleInterval);
         }
         let interval_us = (interval_ns / 1_000) as u64;
-        if interval_us == 0 {
-            return Err(Gap::ClockRollbackOrDuplicate);
-        }
-        let (old, new) = previous
-            .swap
-            .zip(current.swap)
-            .ok_or(Gap::MissingCounters)?;
-        if old.page_bytes != new.page_bytes {
-            return Err(Gap::PageSizeChanged);
-        }
-        let swap_in_pages = new
-            .in_pages
-            .checked_sub(old.in_pages)
-            .ok_or(Gap::CounterRollback)?;
-        let swap_out_pages = new
-            .out_pages
-            .checked_sub(old.out_pages)
-            .ok_or(Gap::CounterRollback)?;
+        let swap_in_pages = new.in_pages - old.in_pages;
+        let swap_out_pages = new.out_pages - old.out_pages;
         let bytes_per_sec =
             |pages| pages as f64 * f64::from(new.page_bytes) * 1_000_000.0 / interval_us as f64;
         Ok(Self::Observed {
@@ -241,7 +269,7 @@ struct Episode {
 pub struct Monitor {
     epoch: String,
     epoch_unix_ms: u64,
-    last_sample: Option<Sample>,
+    baseline: Option<Baseline>,
     last_observation: Option<Observation>,
     state: ObservedState,
     unknown_streak: u8,
@@ -283,7 +311,7 @@ impl Monitor {
         let mut monitor = Self {
             epoch,
             epoch_unix_ms,
-            last_sample: None,
+            baseline: None,
             last_observation: None,
             state: ObservedState::Unknown,
             unknown_streak: 0,
@@ -300,18 +328,47 @@ impl Monitor {
         monitor
     }
 
+    fn measure_paging(&mut self, sample: Sample) -> Result<Paging, Gap> {
+        let Some(baseline) = self.baseline else {
+            sample.clock?;
+            sample.swap.ok_or(Gap::MissingCounters)?;
+            self.baseline = Some(Baseline::Ready(sample));
+            return Err(Gap::FirstSample);
+        };
+        let (floor, quarantined) = match baseline {
+            Baseline::Ready(previous) => (previous, false),
+            Baseline::Quarantined(previous) => (previous, true),
+        };
+
+        // Check raw order and counters before any duration or sleep decision.
+        // A stale interval must not let a regressed reading become the new floor.
+        let pair = match SamplePair::checked(floor, sample) {
+            Ok(pair) => pair,
+            Err(Gap::PageSizeChanged) if !quarantined => {
+                self.baseline = Some(Baseline::Ready(sample));
+                return Err(Gap::PageSizeChanged);
+            }
+            Err(reason) => {
+                self.baseline = Some(Baseline::Quarantined(floor));
+                return Err(reason);
+            }
+        };
+        self.baseline = Some(Baseline::Ready(sample));
+        if quarantined {
+            return Err(Gap::FirstSample);
+        }
+        Paging::between(pair)
+    }
+
     pub fn observe(&mut self, sample: Sample, queue: impl FnOnce() -> Option<QueueCounts>) {
         let observation = Observation {
             sampled_unix_ms: sample.sampled_unix_ms,
-            mono_us: sample
-                .clock
-                .ok()
-                .and_then(crate::host_memory::ClockStamp::mono_us),
+            mono_us: sample.clock.ok().and_then(ClockStamp::mono_us),
             level: sample.level,
-            paging: Paging::between(self.last_sample, sample)
+            paging: self
+                .measure_paging(sample)
                 .unwrap_or_else(|reason| Paging::Unknown { reason }),
         };
-        self.last_sample = sample.clock.is_ok().then_some(sample);
         self.last_observation = Some(observation);
         self.record_follow_up(observation);
 
@@ -500,7 +557,6 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
-    use crate::host_memory::{ClockStamp, SwapCounters};
 
     fn at(second: u64, level: Option<Level>, out_pages: u64) -> Sample {
         Sample {
@@ -709,7 +765,7 @@ mod tests {
             ),
             "sleep-spanning capture was not rejected"
         );
-        assert!(monitor.last_sample.is_none());
+        assert!(matches!(monitor.baseline, Some(Baseline::Quarantined(_))));
         monitor.observe(at(12, normal, 65_636), no_queue_poll);
         assert!(matches!(
             monitor.last_observation.unwrap().paging,
@@ -896,7 +952,7 @@ mod tests {
                         quiet = 0;
                     } else {
                         let previously_open = monitor.episode.is_some();
-                        let baseline = monitor.last_sample.is_some();
+                        let baseline = matches!(monitor.baseline, Some(Baseline::Ready(_)));
                         second += if input == 4 { 16 } else { 4 };
                         if input != 5 {
                             pages += 1024;
@@ -942,40 +998,156 @@ mod tests {
     }
 
     #[test]
+    fn pressure_counter_rollback_cannot_seed_until_the_trusted_floor_returns() {
+        for incoming in [false, true] {
+            for delay in [0, 16] {
+                let mut monitor = Monitor::new("epoch-1".into(), 1, None);
+                let sample = |second, pages| {
+                    let mut sample = at(second, Some(Level::Normal), pages);
+                    if incoming {
+                        let swap = sample.swap.as_mut().unwrap();
+                        swap.in_pages = pages;
+                        swap.out_pages = 0;
+                    }
+                    sample
+                };
+                let no_queue_poll =
+                    || -> Option<QueueCounts> { panic!("quiet samples must not query the queue") };
+                monitor.observe(sample(0, 1_000), no_queue_poll);
+                for (second, pages) in [(4, 0), (8, 1), (24, 2)] {
+                    monitor.observe(sample(second + delay, pages), no_queue_poll);
+                    assert!(
+                        matches!(
+                            monitor.last_observation.unwrap().paging,
+                            Paging::Unknown {
+                                reason: Gap::CounterRollback
+                            }
+                        ),
+                        "regressed counters replaced the trusted floor"
+                    );
+                }
+                let mut wrong_units = sample(28 + delay, 1_000);
+                wrong_units.swap.as_mut().unwrap().page_bytes = 4_096;
+                monitor.observe(wrong_units, no_queue_poll);
+                assert!(matches!(
+                    monitor.last_observation.unwrap().paging,
+                    Paging::Unknown {
+                        reason: Gap::PageSizeChanged
+                    }
+                ));
+                monitor.observe(sample(32 + delay, 1_000), no_queue_poll);
+                assert!(
+                    matches!(
+                        monitor.last_observation.unwrap().paging,
+                        Paging::Unknown {
+                            reason: Gap::FirstSample
+                        }
+                    ),
+                    "restoration must seed without a rate"
+                );
+                monitor.observe(sample(36 + delay, 1_000), no_queue_poll);
+                assert!(matches!(
+                    monitor.last_observation.unwrap().paging,
+                    Paging::Observed {
+                        swap_in_pages: 0,
+                        swap_out_pages: 0,
+                        ..
+                    }
+                ));
+                monitor.observe(sample(40 + delay, 1_010), no_queue_poll);
+                let Paging::Observed {
+                    swap_in_pages,
+                    swap_out_pages,
+                    ..
+                } = monitor.last_observation.unwrap().paging
+                else {
+                    panic!("paging must resume after two compatible samples");
+                };
+                assert_eq!(
+                    (swap_in_pages, swap_out_pages),
+                    if incoming { (10, 0) } else { (0, 10) }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pressure_clock_rollback_or_duplicate_requires_a_new_baseline() {
+        for clock in [(16, 20), (20, 16), (15, 20), (20, 15)] {
+            let mut monitor = Monitor::new("epoch-1".into(), 1, None);
+            let warning = Some(Level::Warning);
+            for i in 0..5 {
+                monitor.observe(at(i * 4, warning, i * 1_024), || {
+                    Some(QueueCounts { held: 1, queued: 0 })
+                });
+            }
+            assert!(monitor.episode.is_some());
+            let mut rejected = at(20, warning, 8_192);
+            rejected.clock = Ok(ClockStamp::from_micros(
+                clock.0 * 1_000_000,
+                clock.1 * 1_000_000,
+            ));
+            let no_queue_poll = || -> Option<QueueCounts> {
+                panic!("incompatible samples must not query the queue")
+            };
+            monitor.observe(rejected, no_queue_poll);
+            assert!(matches!(
+                monitor.last_observation.unwrap().paging,
+                Paging::Unknown {
+                    reason: Gap::ClockRollbackOrDuplicate
+                }
+            ));
+            assert!(monitor.recent.is_empty());
+            assert!(matches!(monitor.state, ObservedState::Unknown));
+            monitor.observe(at(24, warning, 4_096), no_queue_poll);
+            assert!(matches!(
+                monitor.last_observation.unwrap().paging,
+                Paging::Unknown {
+                    reason: Gap::FirstSample
+                }
+            ));
+            monitor.observe(at(28, warning, 4_096), || None);
+            assert!(matches!(
+                monitor.last_observation.unwrap().paging,
+                Paging::Observed {
+                    swap_out_pages: 0,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
     fn pressure_invalid_windows_do_not_supply_rates() {
+        let between = |previous: Option<Sample>, current| {
+            let mut monitor = Monitor::new("epoch-1".into(), 1, None);
+            monitor.baseline = previous.map(Baseline::Ready);
+            monitor.measure_paging(current)
+        };
         let a = at(10, Some(Level::Warning), 100);
         let mut b = at(14, Some(Level::Warning), 200);
-        assert!(matches!(Paging::between(None, b), Err(Gap::FirstSample)));
+        assert!(matches!(between(None, b), Err(Gap::FirstSample)));
         assert!(matches!(
-            Paging::between(Some(a), a),
+            between(Some(a), a),
             Err(Gap::ClockRollbackOrDuplicate)
         ));
         assert!(matches!(
-            Paging::between(Some(b), a),
+            between(Some(b), a),
             Err(Gap::ClockRollbackOrDuplicate)
         ));
         assert!(matches!(
-            Paging::between(Some(a), at(23, None, 200)),
-            Err(Gap::Gap)
+            between(Some(a), at(23, None, 200)),
+            Err(Gap::StaleInterval)
         ));
         assert!(matches!(
-            Paging::between(Some(a), at(14, None, 99)),
+            between(Some(a), at(14, None, 99)),
             Err(Gap::CounterRollback)
         ));
         b.swap.as_mut().unwrap().page_bytes = 4096;
-        assert!(matches!(
-            Paging::between(Some(a), b),
-            Err(Gap::PageSizeChanged)
-        ));
+        assert!(matches!(between(Some(a), b), Err(Gap::PageSizeChanged)));
         b.swap = None;
-        assert!(matches!(
-            Paging::between(Some(a), b),
-            Err(Gap::MissingCounters)
-        ));
+        assert!(matches!(between(Some(a), b), Err(Gap::MissingCounters)));
         b.clock = Err(CaptureError::MissingClock);
-        assert!(matches!(
-            Paging::between(Some(a), b),
-            Err(Gap::MissingClock)
-        ));
+        assert!(matches!(between(Some(a), b), Err(Gap::MissingClock)));
     }
 }

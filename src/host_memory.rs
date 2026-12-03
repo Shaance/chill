@@ -3,8 +3,6 @@ use std::time::Duration;
 
 use crate::execution::now_ms;
 
-// Stateless Darwin reads lifted from the M6 admission preview. Callers own
-// separate baselines according to when their observations are accepted.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
@@ -42,7 +40,14 @@ struct Timebase {
     denom: u32,
 }
 
+const MAX_ENDPOINT_NS: u128 = 250_000;
+const MAX_SUSPEND_NS: u128 = 1_000_000;
+
 impl Timebase {
+    fn exceeds_ns(self, ticks: u128, limit_ns: u128) -> bool {
+        ticks * u128::from(self.numer) > limit_ns * u128::from(self.denom)
+    }
+
     fn nanos(self, ticks: u64) -> u128 {
         u128::from(ticks) * u128::from(self.numer) / u128::from(self.denom)
     }
@@ -51,7 +56,8 @@ impl Timebase {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClockStamp {
     awake_ticks: u64,
-    continuous_ticks: u64,
+    continuous_before: u64,
+    continuous_after: u64,
     timebase: Timebase,
 }
 
@@ -60,33 +66,86 @@ impl ClockStamp {
     pub fn from_micros(awake_us: u64, continuous_us: u64) -> Self {
         Self {
             awake_ticks: awake_us * 1_000,
-            continuous_ticks: continuous_us * 1_000,
+            continuous_before: continuous_us * 1_000,
+            continuous_after: continuous_us * 1_000,
             timebase: Timebase { numer: 1, denom: 1 },
         }
     }
 
     pub fn mono_us(self) -> Option<u64> {
-        u64::try_from(self.timebase.nanos(self.continuous_ticks) / 1_000).ok()
+        u64::try_from(self.timebase.nanos(self.continuous_after) / 1_000).ok()
     }
 
     pub fn elapsed_ns_since(self, earlier: Self) -> Result<u128, CaptureError> {
-        if self.timebase != earlier.timebase {
-            return Err(CaptureError::MissingClock);
+        self.check_window(earlier)?;
+        let elapsed = self.continuous_after - earlier.continuous_after;
+        if elapsed == 0 {
+            return Err(CaptureError::ClockRollback);
         }
-        let awake = self
-            .awake_ticks
-            .checked_sub(earlier.awake_ticks)
-            .ok_or(CaptureError::ClockRollback)?;
-        let continuous = self
-            .continuous_ticks
-            .checked_sub(earlier.continuous_ticks)
-            .ok_or(CaptureError::ClockRollback)?;
-        // Both clocks use the same timebase. Subtract raw durations before
-        // conversion, then allow at most one millisecond of clock-read skew.
-        if self.timebase.nanos(continuous.saturating_sub(awake)) > 1_000_000 {
+        Ok(self
+            .timebase
+            .nanos(self.continuous_after - earlier.continuous_before))
+    }
+
+    pub fn require_newer_than(self, earlier: Self) -> Result<(), CaptureError> {
+        self.check_order(earlier)?;
+        if self.awake_ticks == earlier.awake_ticks
+            || self
+                .timebase
+                .nanos(self.continuous_after - earlier.continuous_after)
+                < 1_000
+        {
+            return Err(CaptureError::ClockRollback);
+        }
+        Ok(())
+    }
+
+    fn check_window(self, earlier: Self) -> Result<(), CaptureError> {
+        self.check_order(earlier)?;
+        let timebase = self.timebase;
+        for stamp in [earlier, self] {
+            let width = stamp.continuous_after - stamp.continuous_before;
+            if timebase.exceeds_ns(u128::from(width), MAX_ENDPOINT_NS) {
+                return Err(CaptureError::MissingClock);
+            }
+        }
+
+        // Continuous time includes suspend. Its readings on either side of
+        // the awake reading bound the clocks' offset at that instant.
+        let (earlier_low, earlier_high) = earlier.offset_bounds();
+        let (later_low, later_high) = self.offset_bounds();
+        let least_suspend = (later_low - earlier_high).max(0) as u128;
+        let most_suspend = (later_high - earlier_low).max(0) as u128;
+        if timebase.exceeds_ns(least_suspend, MAX_SUSPEND_NS) {
             return Err(CaptureError::Suspended);
         }
-        Ok(self.timebase.nanos(continuous))
+        if timebase.exceeds_ns(most_suspend, MAX_SUSPEND_NS) {
+            return Err(CaptureError::MissingClock);
+        }
+        Ok(())
+    }
+
+    fn check_order(self, earlier: Self) -> Result<(), CaptureError> {
+        let timebase = self.timebase;
+        if timebase != earlier.timebase || timebase.numer == 0 || timebase.denom == 0 {
+            return Err(CaptureError::MissingClock);
+        }
+        if earlier.continuous_before > earlier.continuous_after
+            || earlier.continuous_after > self.continuous_before
+            || self.continuous_before > self.continuous_after
+            || earlier.awake_ticks > self.awake_ticks
+        {
+            return Err(CaptureError::ClockRollback);
+        }
+        Ok(())
+    }
+
+    fn offset_bounds(self) -> (i128, i128) {
+        let awake = i128::from(self.awake_ticks);
+        (
+            i128::from(self.continuous_before) - awake,
+            i128::from(self.continuous_after) - awake,
+        )
     }
 }
 
@@ -95,12 +154,33 @@ pub fn validate_capture(
     end: Result<ClockStamp, CaptureError>,
     limit: Duration,
 ) -> Result<ClockStamp, CaptureError> {
+    let start = start?;
     let end = end?;
-    let elapsed_ns = end.elapsed_ns_since(start?)?;
+    end.check_window(start)?;
+    let elapsed_ns = end
+        .timebase
+        .nanos(end.continuous_after - start.continuous_before);
     if elapsed_ns >= limit.as_nanos() {
         return Err(CaptureError::TooLong);
     }
     Ok(end)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn clock_stamp(
+    timebase: Timebase,
+    mut continuous: impl FnMut() -> u64,
+    awake: impl FnOnce() -> u64,
+) -> ClockStamp {
+    let continuous_before = continuous();
+    let awake_ticks = awake();
+    let continuous_after = continuous();
+    ClockStamp {
+        awake_ticks,
+        continuous_before,
+        continuous_after,
+        timebase,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -108,26 +188,20 @@ pub fn validate_capture(
 pub fn read(limit: Duration) -> Sample {
     let timebase = mach_timebase();
     // SAFETY: These clock functions take no arguments and return raw Mach ticks.
-    let (awake_start, start) = unsafe { (libc::mach_absolute_time(), mach_continuous_time()) };
+    let stamp = |timebase| {
+        clock_stamp(
+            timebase,
+            || unsafe { mach_continuous_time() },
+            || unsafe { libc::mach_absolute_time() },
+        )
+    };
+    let start = timebase.map(stamp);
     let (level, swap) = read_host();
     let sampled_unix_ms = now_ms();
-    // SAFETY: As above. Read the continuous clock first to keep its bracket inside the awake one.
-    let (end, awake_end) = unsafe { (mach_continuous_time(), libc::mach_absolute_time()) };
+    let end = timebase.map(stamp);
     Sample {
         level,
-        clock: validate_capture(
-            timebase.map(|timebase| ClockStamp {
-                awake_ticks: awake_start,
-                continuous_ticks: start,
-                timebase,
-            }),
-            timebase.map(|timebase| ClockStamp {
-                awake_ticks: awake_end,
-                continuous_ticks: end,
-                timebase,
-            }),
-            limit,
-        ),
+        clock: validate_capture(start, end, limit),
         sampled_unix_ms,
         swap,
     }
@@ -202,55 +276,6 @@ unsafe extern "C" {
     ) -> libc::kern_return_t;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn stamp(awake_ticks: u64, continuous_ticks: u64) -> ClockStamp {
-        ClockStamp {
-            awake_ticks,
-            continuous_ticks,
-            timebase: Timebase {
-                numer: 125,
-                denom: 3,
-            },
-        }
-    }
-
-    #[test]
-    fn pressure_awake_rounding_does_not_invalidate_capture() {
-        let result = validate_capture(
-            Ok(stamp(300, 301)),
-            Ok(stamp(601, 602)),
-            Duration::from_secs(4),
-        );
-        assert!(
-            result.is_ok(),
-            "rounding alone invalidated an awake capture"
-        );
-    }
-
-    #[test]
-    fn pressure_detects_sleep_and_bounds_clock_skew() {
-        let limit = Duration::from_secs(4);
-        let start = stamp(300, 301);
-        let awake_end = 601;
-        let end = 602;
-        assert_eq!(
-            validate_capture(Ok(start), Ok(stamp(awake_end, end + 24_000_000)), limit),
-            Err(CaptureError::Suspended),
-            "one second of sleep was accepted"
-        );
-        for offset in [23_999, 24_000] {
-            assert!(validate_capture(Ok(start), Ok(stamp(awake_end, end + offset)), limit).is_ok());
-        }
-        assert_eq!(
-            validate_capture(Ok(start), Ok(stamp(awake_end, end + 24_001)), limit),
-            Err(CaptureError::Suspended)
-        );
-    }
-}
-
 #[cfg(target_os = "macos")]
 #[allow(deprecated)] // The locked libc's mach_host_self and mach_task_self still bind the SDK.
 fn read_swap() -> Option<SwapCounters> {
@@ -290,4 +315,183 @@ fn read_swap() -> Option<SwapCounters> {
         in_pages: stats.swapins,
         out_pages: stats.swapouts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stamp(awake_ticks: u64, continuous_ticks: u64) -> ClockStamp {
+        ClockStamp {
+            awake_ticks,
+            continuous_before: continuous_ticks,
+            continuous_after: continuous_ticks,
+            timebase: Timebase {
+                numer: 125,
+                denom: 3,
+            },
+        }
+    }
+
+    fn window(awake_us: u64, before_us: u64, after_us: u64) -> ClockStamp {
+        ClockStamp {
+            continuous_after: after_us * 1_000,
+            ..ClockStamp::from_micros(awake_us, before_us)
+        }
+    }
+
+    fn scripted_endpoint(ticks: [(u64, u64); 3]) -> ClockStamp {
+        use std::cell::Cell;
+
+        let index = Cell::new(0);
+        let next = || {
+            let i = index.get();
+            index.set(i + 1);
+            ticks[i]
+        };
+        clock_stamp(
+            Timebase { numer: 1, denom: 1 },
+            || next().1 * 1_000,
+            || next().0 * 1_000,
+        )
+    }
+
+    #[test]
+    fn pressure_clock_read_order_cannot_mask_sleep() {
+        let limit = Duration::from_secs(4);
+        let awake_stall = scripted_endpoint([(0, 0), (0, 0), (2_000, 2_000)]);
+        let after_sleep = scripted_endpoint([(2_100, 4_100); 3]);
+        assert_eq!(
+            validate_capture(Ok(awake_stall), Ok(after_sleep), limit),
+            Err(CaptureError::MissingClock),
+            "late continuous reading hid a sleep-spanning capture"
+        );
+        assert_eq!(
+            after_sleep.elapsed_ns_since(awake_stall),
+            Err(CaptureError::MissingClock),
+            "late continuous reading hid sleep between captures"
+        );
+        let before_sleep = window(2_000, 2_000, 2_000);
+        assert_eq!(
+            validate_capture(Ok(before_sleep), Ok(after_sleep), limit),
+            Err(CaptureError::Suspended)
+        );
+        assert_eq!(
+            after_sleep.elapsed_ns_since(before_sleep),
+            Err(CaptureError::Suspended)
+        );
+    }
+
+    #[test]
+    fn pressure_ambiguous_sleep_and_outer_capture_limit_are_rejected() {
+        let start = window(10_000, 9_900, 10_100);
+        let ambiguous = window(20_000, 20_800, 21_000);
+        assert_eq!(
+            ambiguous.elapsed_ns_since(start),
+            Err(CaptureError::MissingClock),
+            "ambiguous suspension was treated as comparable"
+        );
+        assert_eq!(
+            validate_capture(Ok(start), Ok(ambiguous), Duration::from_secs(4)),
+            Err(CaptureError::MissingClock)
+        );
+        let just_within = window(20_000, 20_700, 20_900);
+        assert!(just_within.elapsed_ns_since(start).is_ok());
+        assert!(
+            window(10_000, 9_875, 10_125)
+                .elapsed_ns_since(window(0, 0, 0))
+                .is_ok()
+        );
+        assert_eq!(
+            window(10_000, 9_875, 10_126).elapsed_ns_since(window(0, 0, 0)),
+            Err(CaptureError::MissingClock)
+        );
+        assert_eq!(
+            validate_capture(
+                Ok(window(100, 0, 200)),
+                Ok(window(4_000_100, 4_000_000, 4_000_000)),
+                Duration::from_secs(4),
+            ),
+            Err(CaptureError::TooLong)
+        );
+    }
+
+    #[test]
+    fn pressure_rejects_invalid_clock_order_and_timebase() {
+        let before = window(1_000, 900, 1_000);
+        for invalid in [
+            window(2_000, 2_000, 1_999),
+            window(2_000, 999, 1_000),
+            window(999, 1_100, 1_100),
+            window(1_000, 1_000, 1_000),
+        ] {
+            assert_eq!(
+                invalid.elapsed_ns_since(before),
+                Err(CaptureError::ClockRollback)
+            );
+        }
+        for timebase in [
+            Timebase { numer: 0, denom: 1 },
+            Timebase { numer: 1, denom: 0 },
+            Timebase { numer: 2, denom: 1 },
+        ] {
+            let invalid = ClockStamp {
+                timebase,
+                ..window(2_000, 2_000, 2_000)
+            };
+            assert_eq!(
+                invalid.elapsed_ns_since(before),
+                Err(CaptureError::MissingClock)
+            );
+        }
+    }
+
+    #[test]
+    fn pressure_awake_rounding_does_not_invalidate_capture() {
+        let result = validate_capture(
+            Ok(stamp(300, 301)),
+            Ok(stamp(601, 602)),
+            Duration::from_secs(4),
+        );
+        assert!(
+            result.is_ok(),
+            "rounding alone invalidated an awake capture"
+        );
+    }
+
+    #[test]
+    fn pressure_detects_sleep_and_bounds_clock_skew() {
+        let limit = Duration::from_secs(4);
+        let start = stamp(300, 301);
+        let awake_end = 601;
+        let end = 602;
+        assert_eq!(
+            validate_capture(Ok(start), Ok(stamp(awake_end, end + 24_000_000)), limit),
+            Err(CaptureError::Suspended),
+            "one second of sleep was accepted"
+        );
+        for offset in [23_999, 24_000] {
+            assert!(validate_capture(Ok(start), Ok(stamp(awake_end, end + offset)), limit).is_ok());
+        }
+        assert_eq!(
+            validate_capture(Ok(start), Ok(stamp(awake_end, end + 24_001)), limit),
+            Err(CaptureError::Suspended)
+        );
+    }
+
+    #[test]
+    fn pressure_clock_rejects_fractional_excess_suspend() {
+        // A fractional tick above the limit must not round down to it.
+        let fractional = |awake_ticks, continuous| ClockStamp {
+            awake_ticks,
+            continuous_before: continuous,
+            continuous_after: continuous,
+            timebase: Timebase { numer: 2, denom: 3 },
+        };
+        assert_eq!(
+            fractional(3, 1_500_004).elapsed_ns_since(fractional(0, 0)),
+            Err(CaptureError::Suspended),
+            "fractional duration beyond the limit was accepted"
+        );
+    }
 }

@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{self, BufReader},
+    io::{self, BufReader, Write},
     iter,
     os::unix::{
         fs::FileTypeExt,
@@ -49,20 +49,40 @@ pub fn serve(root: &Path, pressure_enabled: bool) -> io::Result<()> {
     let listener = UnixListener::bind(socket)?;
     let (sender, receiver) = mpsc::channel();
     let sender = Arc::new(sender);
-    if pressure_enabled {
+    let pressure = if pressure_enabled {
         let interval = Duration::from_millis(INTERVAL_MS);
         let readings =
             iter::once_with(move || host_memory::read(interval)).chain(iter::from_fn(move || {
                 thread::sleep(interval);
                 Some(host_memory::read(interval))
             }));
-        start_pressure(&root, Arc::downgrade(&sender), readings)?;
-    }
-    thread::Builder::new().spawn(move || listen(listener, sender))?;
+        start_pressure(&root, Arc::downgrade(&sender), readings).map(drop)
+    } else {
+        Ok(())
+    };
+    start_ingress(
+        pressure,
+        move || listen(listener, sender),
+        io::stderr().lock(),
+    )?;
     let error = scheduler.run(receiver).unwrap_err();
     eprintln!("chill: scheduler stopped: {error}");
     // Keep the singleton lock until the OS closes the listener and terminates its workers.
     std::process::exit(125);
+}
+
+fn start_ingress(
+    pressure: io::Result<()>,
+    ingress: impl FnOnce() + Send + 'static,
+    mut diagnostics: impl Write,
+) -> io::Result<JoinHandle<()>> {
+    if pressure.is_err() {
+        let _ = writeln!(
+            diagnostics,
+            "chill: pressure monitor initialization failed (thread)"
+        );
+    }
+    thread::Builder::new().spawn(ingress)
 }
 
 fn start_pressure(
@@ -165,7 +185,58 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
-    use crate::host_memory::{ClockStamp, Level, SwapCounters};
+    use crate::{
+        host_memory::{ClockStamp, Level, SwapCounters},
+        protocol::{Invocation, Phase, Recovery},
+        storage::Record,
+    };
+
+    fn warning_sample(index: u64) -> Sample {
+        let mono_us = index * INTERVAL_MS * 1_000;
+        Sample {
+            clock: Ok(ClockStamp::from_micros(mono_us, mono_us)),
+            sampled_unix_ms: index * INTERVAL_MS,
+            level: Some(Level::Warning),
+            swap: Some(SwapCounters {
+                in_pages: 0,
+                out_pages: index * 1024,
+                page_bytes: 16_384,
+            }),
+        }
+    }
+
+    #[test]
+    fn pressure_thread_start_failure_reports_once_and_queue_responds() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let mut scheduler = Scheduler::replay(Storage::lock(root.path()).unwrap(), None).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let worker = thread::spawn(move || scheduler.run(receiver));
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut diagnostics = Vec::new();
+        let ingress = start_ingress(
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "unavailable worker",
+            )),
+            move || exchange(server, sender).unwrap(),
+            &mut diagnostics,
+        )
+        .unwrap();
+        assert_eq!(
+            diagnostics,
+            b"chill: pressure monitor initialization failed (thread)\n"
+        );
+        send_frame(&mut client, &Request::Active).unwrap();
+        let reply: Reply = read_frame(&mut BufReader::new(client)).unwrap();
+        assert!(matches!(reply, Reply::Active(jobs) if jobs.is_empty()));
+        ingress.join().unwrap();
+        assert!(worker.join().unwrap().is_err());
+        assert!(!root.path().join(pressure_report::REPORT_PATH).exists());
+    }
 
     #[test]
     fn pressure_reports_one_dry_decision_with_an_empty_scheduler() {
@@ -176,19 +247,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         let sender = Arc::new(sender);
         let worker = thread::spawn(move || scheduler.run(receiver));
-        let readings = (0..7).map(|index| Sample {
-            clock: Ok(ClockStamp::from_micros(
-                index * INTERVAL_MS * 1_000,
-                index * INTERVAL_MS * 1_000,
-            )),
-            sampled_unix_ms: index * INTERVAL_MS,
-            level: Some(Level::Warning),
-            swap: Some(SwapCounters {
-                in_pages: 0,
-                out_pages: index * 1024,
-                page_bytes: 16_384,
-            }),
-        });
+        let readings = (0..7).map(warning_sample);
         let monitor = start_pressure(root.path(), Arc::downgrade(&sender), readings).unwrap();
         monitor.join().unwrap().unwrap();
         drop(sender);
@@ -233,6 +292,134 @@ mod tests {
         assert_eq!(decision["next_comparable"]["state"], "observed");
         assert!(decision["action"].is_null());
         assert_eq!(decision["ran"], false);
+    }
+
+    #[test]
+    fn pressure_defers_decision_until_the_scheduler_queue_is_empty() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let storage = Storage::lock(root.path()).unwrap();
+        let held = "a".repeat(32);
+        let queued = "b".repeat(32);
+        // Replay a durable unresolved grant so the real scheduler holds the
+        // slot without starting a child in the test process.
+        storage
+            .write(
+                &held,
+                &Record {
+                    fingerprint: "held-fixture".into(),
+                    owner: None,
+                    phase: Phase::Granted,
+                    audit: None,
+                    boot: None,
+                    release: None,
+                    release_boot: None,
+                    nonce: None,
+                },
+            )
+            .unwrap();
+        let mut scheduler = Scheduler::replay(storage, None).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let sender = Arc::new(sender);
+        let worker = thread::spawn(move || scheduler.run(receiver));
+        let request = |request| {
+            let (reply, response) = mpsc::channel();
+            // SAFETY: geteuid takes no arguments.
+            let uid = unsafe { libc::geteuid() };
+            sender.send((request, Some(uid), None, reply)).unwrap();
+            response.recv_timeout(Duration::from_secs(2)).unwrap().reply
+        };
+        // Submit after replay. A replayed queued record would be abandoned.
+        let submitted = request(Request::Submit {
+            id: queued.clone(),
+            owner: None,
+            invocation: Invocation {
+                cwd: b"/".to_vec(),
+                argv: vec![b"/usr/bin/true".to_vec()],
+                env: vec![],
+            },
+        });
+        assert!(matches!(
+            submitted,
+            Reply::Job {
+                status: Status::Queued,
+                ..
+            }
+        ));
+        assert!(
+            matches!(request(Request::Active), Reply::Active(jobs) if matches!(
+                jobs.as_slice(), [(a, Status::LaunchUnknown, _), (b, Status::Queued, _)] if a == &held && b == &queued
+            ))
+        );
+
+        let (sampled, saw_busy) = mpsc::channel();
+        let (drained, resume_sampling) = mpsc::channel();
+        let readings = (0..7).map(move |index| {
+            if index == 5 {
+                sampled.send(()).unwrap();
+                resume_sampling
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+            }
+            warning_sample(index)
+        });
+        let monitor = start_pressure(root.path(), Arc::downgrade(&sender), readings).unwrap();
+        saw_busy.recv_timeout(Duration::from_secs(2)).unwrap();
+        let report_path = root.path().join(pressure_report::REPORT_PATH);
+        let read_report = || -> serde_json::Value {
+            serde_json::from_slice(&fs::read(&report_path).unwrap()).unwrap()
+        };
+        let report = read_report();
+        assert!(report["open_episode"].is_number());
+        assert!(
+            !report["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["event"]["kind"] == "dry_decision"),
+            "the pressure observer treated held and queued work as empty"
+        );
+
+        assert!(matches!(
+            request(Request::Cancel { id: queued }),
+            Reply::Job {
+                status: Status::Cancelled,
+                ..
+            }
+        ));
+        let Reply::Job {
+            recovery: Some(Recovery::Offer(offer)),
+            ..
+        } = request(Request::Observe {
+            id: held.clone(),
+            output: false,
+        })
+        else {
+            panic!("unresolved grant did not offer operator release")
+        };
+        assert!(matches!(
+            request(Request::Release { id: held, offer }),
+            Reply::Job { .. }
+        ));
+        assert!(matches!(request(Request::Active), Reply::Active(jobs) if jobs.is_empty()));
+        drained.send(()).unwrap();
+        monitor.join().unwrap().unwrap();
+        drop(sender);
+        assert!(worker.join().unwrap().is_err());
+
+        let report = read_report();
+        let decisions: Vec<_> = report["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| &event["event"])
+            .filter(|event| event["kind"] == "dry_decision")
+            .collect();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(
+            decisions[0]["queue"],
+            serde_json::json!({"held": 0, "queued": 0})
+        );
     }
 
     #[test]

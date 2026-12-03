@@ -47,10 +47,19 @@ Retained events are owner-private historical data and are unauthenticated.
 
 The monitor aims to sample every four seconds. Paging comparisons require two
 compatible samples no more than twelve seconds apart. Missing or incompatible
-samples interrupt the evidence streak. A capture that appears to span sleep or
-takes at least one sample interval cannot seed a paging comparison. An interval
-between captures that appears to span sleep also breaks the streak. Both checks
-allow up to one millisecond of clock-read skew. An episode opens after four consecutive
+samples interrupt the evidence streak. On macOS, two continuous-clock readings
+bracket each awake-clock reading. An endpoint wider than 250 microseconds is
+unverifiable. A capture must finish within one sample interval. Both the capture
+and the gap between sample endpoints need evidence that bounds suspend time to
+one millisecond per check. The full counter interval can include up to two such
+allowances. Wider or ambiguous bounds produce unknown paging.
+A duplicate or reversed clock reading, or a drop in either swap counter, cannot
+establish a new baseline. Paging stays unknown until compatible readings reach
+the last trusted clock and counter levels. The first restored reading seeds a
+baseline. The next comparable reading supplies the rate. An unsignaled counter
+reset can therefore leave paging unknown for the rest of that monitor lifetime.
+
+An episode opens after four consecutive
 comparable warning or critical readings if at least two of their three internal
 intervals reach 1 MiB/s in either swap direction. Five consecutive comparable
 normal readings with four quiet internal intervals close it. An episode can
