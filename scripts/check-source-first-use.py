@@ -1,6 +1,5 @@
-"""Verify the preview source archive and two-terminal demo on a fresh Mac."""
+"""Install from the published source assets and run the demo on a fresh Mac."""
 
-import gzip
 import hashlib
 import io
 import os
@@ -17,6 +16,8 @@ PREVIEW_ROOT = "07f0672f0ad7c36186ca85a56292fa176095b7e2"
 SOURCE = "03f0535f3ec71ada790c22791c2026489cf478df"
 TREE = "c5298bc4d954ccd5e54d2560ae3a52d773a32d2e"
 ARCHIVE_SHA256 = "8e2a25351d855029bf5de3a7e9e8682622149c992a6a8159b0105cea131ec5d2"
+ARCHIVE_NAME = "chill-0.1.0-source.tar.gz"
+RELEASE_URL = "https://github.com/Shaance/chill/releases/download/v0.1.0/"
 JOB_A = '''
     i=0
     until [ -f "$CHILL_STATE_DIR/demo.go" ]; do
@@ -38,7 +39,7 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def source_archive(checkout):
+def source_members(checkout):
     def git(*args):
         return subprocess.check_output(["git", "-C", checkout, *args], timeout=15)
 
@@ -54,18 +55,26 @@ def source_archive(checkout):
         require(all(part not in {"", ".", ".."} for part in name.split("/")), "unsafe source path")
         files[name] = (git("cat-file", "blob", blob), int(mode, 8) & 0o777)
     require(len(files) == 85, "unexpected archive member count")
-    output = io.BytesIO()
-    with gzip.GzipFile(fileobj=output, mode="wb", filename="", mtime=0, compresslevel=6) as compressed:
-        with tarfile.open(fileobj=compressed, mode="w") as bundle:
-            for name in sorted(files, key=lambda path: path.split("/")):
-                data, mode = files[name]
-                item = tarfile.TarInfo("chill/" + name)
-                item.mode, item.size = mode, len(data)
-                bundle.addfile(item, io.BytesIO(data))
-    archive = output.getvalue()
+    return files
+
+
+def download_release(scratch):
+    checksum_name = ARCHIVE_NAME + ".sha256"
+    for name in (ARCHIVE_NAME, checksum_name):
+        subprocess.run(
+            ["/usr/bin/curl", "-q", "--fail", "--silent", "--show-error", "--location",
+             "--proto", "=https", "--proto-redir", "=https", "--max-time", "60",
+             "--output", name, RELEASE_URL + name],
+            cwd=scratch, check=True,
+        )
+    checksum = (scratch / checksum_name).read_bytes()
+    require(checksum == f"{ARCHIVE_SHA256}  {ARCHIVE_NAME}\n".encode(), "published checksum sidecar differs")
+    subprocess.run(["/usr/bin/shasum", "-a", "256", "-c", checksum_name], cwd=scratch, check=True)
+    archive = (scratch / ARCHIVE_NAME).read_bytes()
     actual = hashlib.sha256(archive).hexdigest()
     require(actual == ARCHIVE_SHA256, f"archive checksum mismatch: {actual}")
-    return archive, files
+    print(f"Downloaded release archive and checksum anonymously: {RELEASE_URL}", flush=True)
+    return archive
 
 
 def unpack(archive, files, scratch):
@@ -148,7 +157,8 @@ def main(checkout):
     cleanup_confirmed = True
     try:
         require(not scratch.is_relative_to(checkout.resolve()), "scratch is inside checkout")
-        archive, files = source_archive(checkout)
+        files = source_members(checkout)
+        archive = download_release(scratch)
         unpack(archive, files, scratch)
         print(f"Archive verified: {ARCHIVE_SHA256} ({len(files)} regular files and modes)", flush=True)
         source, consumer, replay, state = (scratch / part for part in ("chill", "consumer", "replay", "state"))
@@ -184,6 +194,7 @@ def main(checkout):
     finally:
         if cleanup_confirmed:
             shutil.rmtree(scratch)
+            print("Removed isolated downloads, build, and queue", flush=True)
         else:
             print("Retained isolated queue because teardown was unconfirmed", file=sys.stderr)
 
