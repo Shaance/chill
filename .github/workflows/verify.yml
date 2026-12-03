@@ -45,6 +45,8 @@ jobs:
         run: |
           python3 -B design/code-proof/service_removal_model.py
           python3 -B -u design/code-proof/service_launchd.py target/debug/chill
+      - name: Verify pressure decisions and their mutation controls on macOS
+        run: CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" sh design/code-proof/pressure-decision.sh
 
   launch-proof:
     runs-on: ubuntu-latest
