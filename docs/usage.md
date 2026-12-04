@@ -18,10 +18,6 @@ requires an explicit directory. If a shell still exports
 `WORKSTATION_COORDINATOR_STATE_DIR`, the two settings must point to the same queue.
 Older scripts can keep using the earlier variable by itself.
 
-If the selected queue's control socket is missing or refuses the connection,
-`chill service status` exits 125 with empty stdout. Its stderr names the
-endpoint that did not accept the connection and includes the OS error.
-
 ## Try the experimental macOS pressure monitor
 
 Use a disposable queue and leave it empty. Run these commands from the
@@ -502,6 +498,11 @@ Installation copies the current executable into the state directory and register
 A managed build from a protected folder such as Documents can trigger a macOS folder-access prompt.
 
 To uninstall, pause, allow accepted jobs to settle, then run `chill service remove`. Removal refuses a busy scheduler or an unresolved execution owner. An optional diagnostics write can still be pending after the exact result settles and the execution owner's control socket retires. Removal keeps the original state directory with its job history. If removal is interrupted, repeat it to finish. While the plist remains installed, `service resume` can instead restart and reopen the managed scheduler. Completed removal leaves Paused. Start `chill serve` with the same directory and run `chill service resume` from another terminal to use it in the foreground.
+
+After completed removal, `chill service status` connects directly to the same
+queue's control socket. If the socket is missing or refuses the connection,
+status exits 125 with empty stdout. Stderr names the endpoint and includes
+the OS error.
 
 To upgrade, keep `CHILL_STATE_DIR` pointed at the original state directory. Pause and let accepted work drain. Keep a copy of the previous `chill` executable outside the state directory until removal finishes. Use the new `chill` on your `PATH` for the following commands.
 
