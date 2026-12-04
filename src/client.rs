@@ -672,7 +672,21 @@ fn describe_term(attempt: Option<TermAttempt>) -> &'static str {
 
 fn ask(root: &Path, request: &Request) -> io::Result<(Reply, BufReader<UnixStream>)> {
     private_dir(root)?;
-    let mut stream = UnixStream::connect(root.join(SOCKET))?;
+    let socket = root.join(SOCKET);
+    let mut stream = UnixStream::connect(&socket).map_err(|error| {
+        if matches!(request, Request::Admission(None))
+            && matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            )
+        {
+            return io::Error::new(
+                error.kind(),
+                format!("no Chill service listener accepted the connection at {socket:?}: {error}"),
+            );
+        }
+        error
+    })?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     send_frame(&mut stream, request)?;
