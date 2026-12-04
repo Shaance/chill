@@ -526,6 +526,85 @@ mod tests {
         assert!(cargo_action(&invocation, 2).is_none());
     }
 
+    fn arithmetic_policy(memory_budget: u64, swap_in_limit: u64) -> Policy {
+        serde_json::from_value(serde_json::json!({
+            "cargo": "/unused/cargo",
+            "max_jobs": 1,
+            "build": {"memory_bytes": 1, "scratch_bytes": 1},
+            "check": {"memory_bytes": 1, "scratch_bytes": 1},
+            "profile": {"server": {
+                "memory_budget_bytes": memory_budget,
+                "margin_bytes": 1,
+                "min_cpu_idle_basis_points": 5000,
+                "max_swap_in_bytes_per_sec": swap_in_limit,
+                "max_swap_out_bytes_per_sec": 8192
+            }}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn pair_estimates_use_full_width_inclusive_memory_and_checked_scratch() {
+        let overlap = Overlap::new(arithmetic_policy(u64::MAX, 4096));
+        let estimate = |memory, scratch| Estimate {
+            memory_bytes: NonZeroU64::new(memory).unwrap(),
+            scratch_bytes: NonZeroU64::new(scratch).unwrap(),
+        };
+        let small = estimate(1, 1);
+        assert_eq!(
+            overlap.combined_scratch(small, estimate(u64::MAX - 2, u64::MAX - 1)),
+            Some(u64::MAX),
+        );
+        // Each wrapping sum would look small enough to keep evaluating a grant.
+        assert_eq!(overlap.combined_scratch(small, estimate(u64::MAX, 1)), None);
+        assert_eq!(overlap.combined_scratch(small, estimate(1, u64::MAX)), None);
+    }
+
+    #[test]
+    fn host_limits_use_both_paging_rates_and_inclusive_cpu_without_narrowing() {
+        use crate::host_memory::{Sample, SwapCounters};
+        use OverlapWaitReason::{CpuHeadroom, HostEvidenceUnavailable, Paging};
+
+        let capture = |us, ticks, in_pages, out_pages| Resources {
+            memory: Sample {
+                level: Some(Level::Normal),
+                clock: Ok(ClockStamp::from_micros(us, us)),
+                sampled_unix_ms: 0,
+                swap: Some(SwapCounters {
+                    page_bytes: 4096,
+                    in_pages,
+                    out_pages,
+                }),
+            },
+            cpu: Some(CpuTicks(ticks)),
+        };
+        let check = |elapsed, input, output, idle, input_limit| {
+            let mut overlap = Overlap::new(arithmetic_policy(u64::MAX, input_limit));
+            assert_eq!(
+                overlap.check_host(capture(1_000_000, [0; 4], 0, 0)).0,
+                Err(HostEvidenceUnavailable)
+            );
+            overlap
+                .check_host(capture(
+                    1_000_000 + elapsed,
+                    [idle, u32::MAX, 0, 0],
+                    input,
+                    output,
+                ))
+                .0
+        };
+
+        assert_eq!(check(1_000_000, 1, 2, u32::MAX, 4096), Ok(()));
+        assert_eq!(check(1_000_000, 2, 2, u32::MAX, 4096), Err(Paging));
+        assert_eq!(check(1_000_000, 1, 3, u32::MAX, 4096), Err(Paging));
+        assert_eq!(check(1_000_000, 1, 2, u32::MAX - 1, 4096), Err(CpuHeadroom));
+        // 4096 bytes in 1.5s is strictly above 2730 bytes/s.
+        assert_eq!(check(1_500_000, 1, 0, u32::MAX, 2730), Err(Paging));
+        assert_eq!(check(1_500_000, 1, 0, u32::MAX, 2731), Ok(()));
+        // A narrowed u64 numerator wraps to zero before comparison.
+        assert_eq!(check(1_000_000, 1 << 46, 0, u32::MAX, 4096), Err(Paging));
+    }
+
     #[test]
     fn a_sleep_crossing_defers_but_a_fresh_cpu_and_paging_window_can_admit() {
         use crate::host_memory::{Sample, SwapCounters};

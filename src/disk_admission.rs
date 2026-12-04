@@ -209,14 +209,14 @@ mod tests {
         fs::write(
             root.path().join("admission-policy"),
             serde_json::json!({
-                "volume_floor": [{"path": root.path(), "min_free_bytes": 1}]
+                "volume_floor": [{"path": root.path(), "min_free_bytes": 2}]
             })
             .to_string(),
         )
         .unwrap();
         let (mut admission, _) = DiskAdmission::load(root.path()).unwrap();
         assert!(admission.allows("fifo-head", 0));
-        assert!(!admission.allows("fifo-head", u64::MAX - 1));
+        assert!(!admission.allows("fifo-head", u64::MAX - 2));
         let wait = admission.wait_for("fifo-head").unwrap();
         assert_eq!(wait.floor_bytes, NonZeroU64::MAX);
         assert!(matches!(
@@ -225,6 +225,13 @@ mod tests {
         ));
         assert!(admission.allows("fifo-head", 0));
         assert!(admission.wait_for("fifo-head").is_none());
+
+        // Any wrapping addition yields a floor of one here, despite the
+        // passing floor-alone control. Require the actual overflow outcome.
+        assert!(!admission.allows("fifo-head", u64::MAX));
+        let wait = admission.wait_for("fifo-head").unwrap();
+        assert_eq!(wait.floor_bytes, NonZeroU64::MAX);
+        assert!(matches!(wait.reason, AdmissionWaitReason::Unknown));
     }
 
     #[test]
