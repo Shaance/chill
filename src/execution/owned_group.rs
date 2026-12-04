@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::protocol::{Outcome, Status, TermAttempt};
+use crate::protocol::{ObservedMemory, Outcome, Status, TermAttempt};
 
 #[cfg(target_os = "linux")]
 #[path = "owned_group/linux.rs"]
@@ -21,8 +21,14 @@ pub(super) struct OwnedGroup {
 
 enum Leader {
     Owned(Child),
-    Reaped(Outcome),
+    Reaped(ReapedLeader),
     Lost,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReapedLeader {
+    pub(super) outcome: Outcome,
+    pub(super) observed_memory: Option<ObservedMemory>,
 }
 
 impl OwnedGroup {
@@ -74,7 +80,7 @@ impl OwnedGroup {
         self.term
     }
 
-    pub(super) fn finished(&mut self) -> Option<Outcome> {
+    pub(super) fn finished(&mut self) -> Option<ReapedLeader> {
         if let Leader::Owned(child) = &mut self.leader {
             if Instant::now() < self.next_scan {
                 return None;
@@ -95,23 +101,15 @@ impl OwnedGroup {
             if !leader_only(self.pgid) {
                 return None;
             }
-            let status = match child.try_wait() {
-                Ok(Some(status)) => status,
+            let reaped = match reap(child) {
+                Ok(Some(reaped)) => reaped,
                 Ok(None) => return None,
                 Err(error) => {
                     self.lose_leader(error);
                     return None;
                 }
             };
-            let outcome = match (status.code(), status.signal()) {
-                (Some(code), _) => Outcome::Exit(code),
-                (_, Some(signal)) => Outcome::Signal(signal),
-                _ => {
-                    self.lose_leader(io::Error::other("wait returned a nonterminal status"));
-                    return None;
-                }
-            };
-            self.leader = Leader::Reaped(outcome);
+            self.leader = Leader::Reaped(reaped);
             if !group_absent(self.pgid) {
                 eprintln!(
                     "chill: group {} absence unconfirmed after leader reap; signal unavailable",
@@ -119,10 +117,10 @@ impl OwnedGroup {
                 );
                 return None;
             }
-            return Some(outcome);
+            return Some(reaped);
         }
         match self.leader {
-            Leader::Reaped(outcome) if group_absent(self.pgid) => Some(outcome),
+            Leader::Reaped(reaped) if group_absent(self.pgid) => Some(reaped),
             _ => None,
         }
     }
@@ -182,6 +180,61 @@ fn observe_exit(child: &Child) -> io::Result<bool> {
     }
 }
 
+fn reap(child: &mut Child) -> io::Result<Option<ReapedLeader>> {
+    #[cfg(target_os = "macos")]
+    let waited = wait4(child)?;
+    #[cfg(not(target_os = "macos"))]
+    let waited = child.try_wait()?.map(|status| (status, None));
+
+    let Some((status, observed_memory)) = waited else {
+        return Ok(None);
+    };
+    let outcome = match (status.code(), status.signal()) {
+        (Some(code), _) => Outcome::Exit(code),
+        (_, Some(signal)) => Outcome::Signal(signal),
+        _ => return Err(io::Error::other("wait returned a nonterminal status")),
+    };
+    Ok(Some(ReapedLeader {
+        outcome,
+        observed_memory,
+    }))
+}
+
+#[cfg(target_os = "macos")]
+fn wait4(child: &Child) -> io::Result<Option<(std::process::ExitStatus, Option<ObservedMemory>)>> {
+    let pid = child.id() as libc::pid_t;
+    let mut status = 0;
+    // SAFETY: rusage contains integer fields and zeroed is valid.
+    let mut usage = unsafe { std::mem::zeroed::<libc::rusage>() };
+    loop {
+        // SAFETY: this owner is the sole reaper of the exact live or zombie Child.
+        // Both output pointers are valid and writable. A positive return consumes
+        // the pin, and the caller replaces Leader::Owned before serving controls.
+        let waited = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) };
+        match waited {
+            0 => return Ok(None),
+            waited if waited == pid => {
+                let bytes = u64::try_from(usage.ru_maxrss)
+                    .ok()
+                    .and_then(std::num::NonZeroU64::new);
+                let observed_memory =
+                    bytes.map(|bytes| ObservedMemory::DarwinWait4LeaderMaxRss { bytes });
+                return Ok(Some((
+                    std::process::ExitStatus::from_raw(status),
+                    observed_memory,
+                )));
+            }
+            -1 => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+            _ => return Err(io::Error::other("wait4 returned an unexpected child")),
+        }
+    }
+}
+
 fn signal_term(child: &Child) -> TermAttempt {
     let pgid = child.id() as libc::pid_t;
     // SAFETY: the caller just verified the wait relationship without reaping.
@@ -219,3 +272,31 @@ fn leader_only(pgid: libc::pid_t) -> bool {
 
 #[cfg(target_os = "linux")]
 use linux::leader_only;
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::{os::unix::process::CommandExt, process::Command};
+
+    #[test]
+    fn a_consumed_leader_cannot_yield_an_outcome_or_signal_capability() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 23"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(23));
+        assert_eq!(
+            wait4(&child).err().unwrap().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        let mut group = OwnedGroup::new(child);
+        assert!(group.finished().is_none());
+        assert!(matches!(group.leader, Leader::Lost));
+        group.cancel();
+        assert!(matches!(
+            group.term_attempt(),
+            Some(TermAttempt::Unavailable)
+        ));
+    }
+}

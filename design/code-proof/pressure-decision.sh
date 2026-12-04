@@ -29,6 +29,7 @@ uncertainty=host_memory::tests::pressure_ambiguous_sleep_and_outer_capture_limit
 exact_tolerance=host_memory::tests::pressure_clock_rejects_fractional_excess_suspend
 rollback=pressure_monitor::tests::pressure_counter_rollback_cannot_seed_until_the_trusted_floor_returns
 start_order=server::tests::pressure_thread_start_failure_reports_once_and_queue_responds
+advisory=scheduler::admission_preview_tests::accepted_preview_keeps_rollback_and_missing_evidence_out_of_grant_authority
 
 matches_mutant_failure() {
     grep -Fxq "test $1 ... FAILED" "$scratch/test.log" || return 1
@@ -74,7 +75,7 @@ for name in "$decision" "$exploration" "$mailbox" "$namespace" "$split" "$reclai
     "$uncertainty" "$exact_tolerance" "$rollback" \
     host_memory::tests::pressure_rejects_invalid_clock_order_and_timebase \
     pressure_monitor::tests::pressure_clock_rollback_or_duplicate_requires_a_new_baseline \
-    "$start_order" \
+    "$start_order" "$advisory" \
     pressure_monitor::tests::pressure_restart_marks_old_pending_observation_and_restarts_evidence \
     pressure_monitor::tests::pressure_streaks_require_comparable_and_quiet_windows \
     pressure_monitor::tests::pressure_discards_retained_unexpected_action_or_identity \
@@ -179,7 +180,7 @@ PY
 run_case "$capture_time" 101 'delayed evidence was stamped at report time'
 cp "$root/src/pressure_report.rs" src/pressure_report.rs
 
-for mutant in M7a M7b M8 M9 M10 M11 M12 M13 M14 M15; do
+for mutant in M7a M7b M8 M9 M10 M11 M12 M13 M14 M15 M16; do
     python3 - "$mutant" <<'PY'
 from pathlib import Path
 import sys
@@ -190,7 +191,7 @@ mutations = {
         b" > timebase.nanos(self.awake_ticks) - timebase.nanos(earlier.awake_ticks) {"),
     "M7b": ("host_memory", b"const MAX_SUSPEND_NS: u128 = 1_000_000;",
         b"const MAX_SUSPEND_NS: u128 = u64::MAX as u128;"),
-    "M8": ("pressure_monitor",
+    "M8": ("host_memory/paging",
         b"let interval_ns = end.elapsed_ns_since(start).map_err(|error| match error {\n"
         b"            CaptureError::Suspended => Gap::InterSampleSuspended,\n"
         b"            other => other.into(),\n        })?;",
@@ -207,11 +208,18 @@ mutations = {
     "M12": ("host_memory", b"if timebase.exceeds_ns(most_suspend, MAX_SUSPEND_NS) {", b"if false {"),
     "M13": ("host_memory", b"ticks * u128::from(self.numer) > limit_ns * u128::from(self.denom)",
         b"ticks * u128::from(self.numer) / u128::from(self.denom) > limit_ns"),
-    "M14": ("pressure_monitor", b"self.baseline = Some(Baseline::Quarantined(floor));",
-        b"self.baseline = Some(Baseline::Ready(sample));"),
+    "M14": ("host_memory/paging", b"self.0 = Some(Baseline::Quarantined(floor));",
+        b"self.0 = Some(Baseline::Ready(sample));"),
     "M15": ("server",
         b"let listener = start_listener()?;\n    if start_monitor().is_err() {",
         b"let monitor = start_monitor();\n    let listener = start_listener()?;\n    if monitor.is_err() {"),
+    "M16": ("scheduler",
+        b'        self.storage\n            .write(&id, &record)\n'
+        b'            .map_err(|error| io::Error::other(format!("could not confirm acceptance: {error}")))?;\n'
+        b'        self.admission_preview = next_sampler;',
+        b'        self.admission_preview = next_sampler;\n'
+        b'        self.storage\n            .write(&id, &record)\n'
+        b'            .map_err(|error| io::Error::other(format!("could not confirm acceptance: {error}")))?;'),
 }
 module, before, after = mutations[sys.argv[1]]
 source = Path("src", module + ".rs")
@@ -229,10 +237,20 @@ PY
         M11) run_case "$clock_order" 101 'late continuous reading hid a sleep-spanning capture';;
         M12) run_case "$uncertainty" 101 'ambiguous suspension was treated as comparable';;
         M13) run_case "$exact_tolerance" 101 'fractional duration beyond the limit was accepted';;
-        M14) run_case "$rollback" 101 'regressed counters replaced the trusted floor';;
+        M14)
+            run_case "$rollback" 101 'regressed counters replaced the trusted floor'
+            run_case "$advisory" 101 'failed: f'
+            grep -Fq 'swap_out_pages: 10' "$scratch/test.log"
+            ;;
         M15) run_case "$start_order" 101 'the optional observer took the required listener thread';;
+        M16)
+            run_case "$advisory" 101 'left == right'
+            grep -Eq '^[[:space:]]*left: Rollback$' "$scratch/test.log"
+            grep -Fq 'right: Observed { window_start_mono_us: 1000000, window_us: 4000000, swap_in_pages: 0, swap_out_pages: 1 }' "$scratch/test.log"
+            ;;
     esac
     cp "$root/src/host_memory.rs" "$root/src/pressure_monitor.rs" "$root/src/pressure_report.rs" \
-        "$root/src/server.rs" src/
+        "$root/src/scheduler.rs" "$root/src/server.rs" src/
+    cp "$root/src/host_memory/paging.rs" src/host_memory/paging.rs
 done
 diff -r src "$root/src"

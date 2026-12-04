@@ -2,9 +2,11 @@
 
 # Chill
 
-Chill gives coding agents a shared build queue on macOS. When Codex and Claude Code send builds to Chill, one runs and the other waits. If a chat closes, another agent can pick up its saved job without starting the build again.
+Chill gives coding agents a shared build queue and lets you choose how hard they push your Mac. At the keyboard, you want it to stay responsive. As a build server, you want it to finish more builds. Starting another compiler can delay the whole queue if the Mac starts swapping or builds compete for disk I/O.
 
-**Source preview.** Build the `chill` command from this checkout.
+In v0.1.0, jobs on a shared queue run one at a time in submission order. If a chat closes, another agent can rejoin its job with the original key. [Source release](https://github.com/Shaance/chill/releases/tag/v0.1.0)
+
+This source preview still defaults to one active build. The queue owner can set local disk floors and opt in to a second slot for eligible Cargo commands on macOS.
 
 ## Give this to your coding agent
 
@@ -28,9 +30,15 @@ In a Cargo trial, Claude Code queued behind a terminal. Codex rejoined Claude’
 
 [Try queueing and replay in two terminals](docs/demo.md) with a temporary queue.
 
+## Choose how much work can overlap
+
+The queue owner chooses an `interactive` profile for use at the keyboard or a `server` profile for a dedicated build machine. Both use the limits the owner supplies. Give Cargo build and check their own memory and scratch-space estimates. Chill checks both jobs’ estimates against the memory budget and disk floors, along with current memory pressure and recent paging and CPU idle readings. [Disk setup](docs/usage.md#set-an-optional-disk-floor) · [Overlap setup](docs/usage.md#experimental-opt-in-for-overlapping-cargo-work)
+
+Only direct `cargo build` or `cargo check` through the configured trusted driver, already using a supported `-j N` or `--jobs N`, can get the second slot. The preview also recognizes a single literal `--bin NAME` and `--target-dir ABS`. The owner covers output and cache volumes through declared disk floors. Keep the usual build command. Wrappers, commands without an explicit jobs limit, and unrecognized work still use the ordinary serial queue. If evidence or capacity is missing, the waiting build can report why through `status --key-file` while the current build continues.
+
 ## Where Chill is headed
 
-The goal is a Mac that stays responsive while agents work. Planned features include showing which sessions hold memory, asking Herder to release finished workers that can resume, and letting builds overlap when measurements show the Mac has room. [Roadmap](docs/roadmap.md)
+An incremental Rust check, a clean Rust build and a clean iOS simulator build can put very different demands on the Mac. The goal is for Chill to account for those differences without requiring a hand-tuned rule for every pair. The operator’s estimates guide admission. A running job can exceed them. Foreground responsiveness and disk I/O still need measurement. [Roadmap](docs/roadmap.md)
 
 ## Details
 

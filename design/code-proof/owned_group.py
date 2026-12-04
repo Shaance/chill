@@ -121,6 +121,9 @@ def probe(mode, expected_code, expected_status, expected_exit):
         for writer in outputs:
             writer.close()
 
+        if sys.platform == "darwin":
+            waited, _, _ = os.wait4(leader, os.WNOHANG)
+            require(waited == 0, "wait4 reaped the leader before its release")
         release.write(b"q")
         first = until_ready(lambda: observe(leader), deadline, "leader did not exit")
         require(
@@ -150,8 +153,17 @@ def probe(mode, expected_code, expected_status, expected_exit):
 
         zombie_group = query_group(leader)
         require(zombie_group in ("0", "EPERM"), f"{mode}: zombie-only group returned {zombie_group}")
-        reaped = reap_ready(leader)
-        require(reaped == expected_exit, f"{mode}: waitpid returned {reaped}, expected {expected_exit}")
+        if sys.platform == "darwin":
+            waited, status, usage = os.wait4(leader, os.WNOHANG)
+            require(waited == leader, "wait4 did not reap the exact observed leader")
+            require(usage.ru_maxrss > 0, "wait4 reported no positive max RSS")
+            reaped = os.waitstatus_to_exitcode(status)
+            reaper = "wait4"
+            print(f"{mode}: Darwin wait4 peak RSS={usage.ru_maxrss} bytes")
+        else:
+            reaped = reap_ready(leader)
+            reaper = "waitpid"
+        require(reaped == expected_exit, f"{mode}: {reaper} returned {reaped}, expected {expected_exit}")
         reaped_group = query_group(leader)
         require(reaped_group == "ESRCH", f"{mode}: group query after reap returned {reaped_group}")
         try:
@@ -163,7 +175,7 @@ def probe(mode, expected_code, expected_status, expected_exit):
 
         print(
             f"{mode}: waitid twice matched (code={first.si_code}, status={first.si_status}), "
-            f"zombie-only group={zombie_group}, waitpid exit={reaped}, "
+            f"zombie-only group={zombie_group}, {reaper} exit={reaped}, "
             f"group after reap={reaped_group}, second waitpid=ECHILD"
         )
 

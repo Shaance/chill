@@ -210,7 +210,7 @@ If `status` shows `cancellation-pending`, the scheduler has withdrawn the comman
 
 ## Queue behavior
 
-- One scheduler owns the local state directory and processes accepted jobs in order. It admits up to 32 waiting jobs in addition to one active build. A full queue refuses new submissions so the caller can retry with its original key. Use a short, owner-private directory on a local filesystem. The client connects to the configured daemon and reports connection failures.
+- One scheduler owns the local state directory and processes accepted jobs in order. By default it admits up to 32 waiting jobs in addition to one active build. A full queue refuses new submissions so the caller can retry with its original key. Use a short, owner-private directory on a local filesystem. The client connects to the configured daemon and reports connection failures.
 - Builds inherit the caller's working directory, argument and environment bytes, and receive empty stdin. They run in a separate process group. Submit foreground build commands that keep their work in that group. The slot waits for the build leader, output capture and its process group to finish. A lingering helper that retains a pipe or stays in the group can keep the slot occupied. A build must finish without waiting on another submission to this coordinator.
 - `wait` replays both streams separately after completion and returns the build's exit code or `128 + signal`. Capture retains the first 4 MiB of each stream, and wait reports truncation or incomplete capture. A broken replay connection may already have delivered a prefix. A new wait starts from byte zero. `status` shows the queue reason and submission, grant, observed start, and finish times as Unix milliseconds while audit detail is retained. Grant time records the durable authorization. Start time records an observed spawn. The owner receipt supplies the timestamp when it settles the build.
 - The 16 most recent settled records with an audit retain that audit and up to 8 MiB of captured output per result. Withdrawn jobs, failed launches and abandoned jobs count toward this window. Attested jobs with a live or unresolved owner enter the window once the daemon adopts an exact result. Their capture files can stay outside the window until then. A cleanup error can extend retention, and the daemon retries output cleanup on restart. For an expired exit, `status` reports `output-expired` and `wait` reports the recorded outcome and exits 125.
@@ -251,9 +251,111 @@ rechecked after 30 seconds even without client activity. Status requests do
 not force an early check. Accepted jobs can still drain while paused, and
 running jobs continue normally. The check does not reserve space.
 
+### Experimental opt-in for overlapping Cargo work
+
+The optional `overlap` entry in `admission-policy` adds a resource reserve
+for one additional grant on macOS. Keep at least one `volume_floor` for
+responsive local paths. Omit `overlap` for the one-job queue. A valid pair
+recovered after removing the entry keeps its holds and drains before new grants.
+
+For a fresh queue, [build Chill and create a local queue directory](#run-in-the-foreground)
+owned by you with mode `0700`. Save the policy as a regular file named
+`admission-policy` at the root of that directory, then run `chill serve` with
+`CHILL_STATE_DIR` set to that directory. Chill reads the file at startup.
+For an existing queue, run `chill service pause` with its `CHILL_STATE_DIR`
+and let accepted work finish before updating the file and restarting.
+If the queue was accepting work before the change, run `chill service resume`
+after restart with the same `CHILL_STATE_DIR`. A deliberate pause persists
+across restart.
+
+This example uses hypothetical estimates and reserve values for a dedicated
+build Mac. Use your own estimates, limits and paths.
+
+```json
+{
+  "volume_floor": [
+    {"path": "/Volumes/Builds/work", "min_free_bytes": 8589934592}
+  ],
+  "overlap": {
+    "cargo": "/Users/build/.cargo/bin/cargo",
+    "max_jobs": 2,
+    "build": {"memory_bytes": 4294967296, "scratch_bytes": 2147483648},
+    "check": {"memory_bytes": 2147483648, "scratch_bytes": 1073741824},
+    "profile": {
+      "server": {
+        "memory_budget_bytes": 17179869184,
+        "margin_bytes": 2147483648,
+        "min_cpu_idle_basis_points": 2000,
+        "max_swap_in_bytes_per_sec": 0,
+        "max_swap_out_bytes_per_sec": 0
+      }
+    }
+  }
+}
+```
+
+Set `cargo` to an absolute path to a Cargo driver you trust, such as your
+installed rustup Cargo proxy. Chill resolves symlinks and verifies the
+canonical executable and parent directories are owned by you or root and
+have no POSIX group or other write bits. These checks assume operator
+control of ACLs, executable loading and project configuration. The estimate
+applies to the configured driver without selecting a compiler. Cover the
+toolchains and workspace configuration that driver may choose. Explicit
+toolchain overrides and compiler wrappers run alone. An eligible submission
+uses the configured executable selected when the queue accepted it, with the
+original arguments, directory and environment. If another lookup is busy or
+PATH cannot be classified, the submission keeps the usual serial launch.
+
+Set `max_jobs` to the largest explicit Cargo jobs count eligible for
+overlap. Give `build` and `check` their own memory and scratch estimates.
+This trial recognizes direct `cargo build` and `cargo check` with `-j N`
+or `--jobs N` and the optional `--locked`, `--offline` and `--release`
+flags. It also recognizes one
+`--bin NAME` and one `--target-dir ABS`, both as a flag and a separate value.
+The binary name can have up to 255 ASCII bytes. It starts with a letter,
+digit or underscore, and can also contain hyphens after that. The target
+path must be absolute, fit the platform's path limit, and contain no glob
+characters (`*`, `?`, `[`, `]`). Repeating a selector or the jobs option,
+or adding an unsupported option, keeps the build serial.
+
+Choose either `interactive` or `server` in `profile`. Changing only the
+label gives the same admission decisions. The numeric values set the
+reserve. CPU idle is in basis points from 1 to 10,000 (0.01% to 100%).
+This example requires at least 20% CPU idle and zero observed swap-in
+and swap-out over the sampling interval.
+
+With an eligible build running and an eligible check at the head of the queue,
+Chill adds their memory estimates and the margin. Here 4 + 2 + 2 GiB fits the
+16 GiB budget. With a 7 GiB budget the check would wait with
+`overlap_wait=reserve_budget`. Once the memory check passes, Chill adds both
+scratch estimates to each disk floor. The example needs 8 + 2 + 1 GiB, or
+11 GiB free, on the declared volume. With 10 GiB free the check would wait with
+`admission_wait=below_floor`. If both checks pass, Chill still needs current
+host evidence before granting the second slot.
+
+Configure floors on the local volumes your builds can write to, including
+target directories, intermediate output and package caches. Chill checks
+only the declared paths. A target argument supplies no filesystem discovery,
+ownership check or reservation. Even with two grants, Cargo can wait on
+shared locks.
+The additional grant also requires fresh, compatible macOS paging and CPU
+tick deltas over paired capture envelopes, with normal pressure at both
+ends. Each grant capture brackets the reads within 100 ms; the counters
+are read in sequence inside that bracket.
+An unknown running-job estimate or an unavailable host reading keeps the
+FIFO head queued. A recovered owner has no in-memory estimate and drains
+before another grant. On systems without macOS kernel evidence the queue
+remains serial. Keyed `chill status` shows the current head's last checked
+`overlap_wait` reason and when it can be checked again. A disk refusal uses
+the existing `admission_wait` fields.
+
+Estimates guide admission. A running process can exceed them. CPU idle is
+a host-wide observation. I/O and foreground responsiveness are unmeasured
+in this trial.
+
 ## Inspect recent builds
 
-Run `chill status --recent` for the held job and FIFO queue,
+Run `chill status --recent` for any held jobs and the FIFO queue,
 followed by up to 16 retained settlements, newest first. The view reports the
 job ID, whether the slot was occupied when the request arrived, elapsed queue
 time, observed start and finish times, and the recorded outcome. For a job
@@ -272,6 +374,56 @@ Use `status ID` for the recovery details of a known job. Released owners still
 awaiting a receipt, interrupted unaccepted submissions, and older expired
 results can be looked up by ID but are outside this bounded list. Compact
 records preserve the original ID and outcome after audit detail expires.
+
+### See recorded history for an invocation
+
+`status --recent` shows a workload history line below each held or queued
+job. It uses only retained owner results from earlier jobs in this queue
+with the same command, working directory and environment. Different request
+keys can share those results. A first-seen invocation, or one without
+matching retained results, shows unknown history.
+
+Chill reports the largest recorded Darwin `wait4` peak RSS for the leader
+and descendants accounted for at wait, plus the longest and latest
+recorded start-to-finish intervals when both timestamps are valid. The
+sample counts show how many receipts supplied each measure. Chill reports
+observed exit outcomes and how many receipts record a TERM accepted by the kernel.
+Nonzero exits, signals, and accepted TERM followed by a zero exit supply
+lower-bound samples. Output truncation does not change a sample.
+
+These observations do not measure the simultaneous process-tree peak,
+I/O, disk high-water, cold or warm build state, or a broader workload
+class. They do not change admission or the submission-time preview.
+
+### Read the admission preview
+
+For newly accepted requests, `chill status ID` also shows the diagnostic preview
+taken at submission. `reason` records the actual slot at submission, and
+`granted_ms` appears only after the existing FIFO scheduler grants the slot.
+Submitting the same key again retains its original observation.
+
+A request with the slot available shows `preview=not-applicable`. While the
+slot is occupied, warning, critical or an observed positive
+swap-out delta yields `preview=defer`. Otherwise it shows
+`preview=insufficient-evidence`. This preview supplies no grant decision, and
+workload memory stays unknown.
+
+The macOS sampler reads kernel pressure and host-wide Mach swap counters.
+Paging measures changes in native kernel pages across captures associated
+with accepted requests in one scheduler lifetime. It uses the same clock
+and counter checks as the pressure monitor, including a 12-second window
+and checks for sleep during or between captures. An invalid capture,
+missing counters, or a clock or counter rollback leaves the previous
+trusted sample in place. The first compatible capture then establishes a
+baseline without a paging delta. A compatible capture after a stale
+interval can establish the baseline immediately.
+Status shows timestamps relative to scheduler start and a paging duration
+derived from the checked upper bound, both reported in whole microseconds.
+The timestamps cannot be compared across restarts. The OS may cache its counter report, so a zero
+delta supplies no evidence of an idle host.
+An older audit without a preview shows `preview=unrecorded`. Records with no
+retained audit omit preview fields. On unsupported hosts the observation is
+unavailable.
 
 ## Recover a held slot
 

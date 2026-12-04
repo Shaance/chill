@@ -854,6 +854,79 @@ fn caller_loss_preserves_queue_exact_output_audit_and_exit() {
 }
 
 #[test]
+fn contended_preview_preserves_fifo_and_replay_evidence() {
+    let fixture = Fixture::new();
+    fixture.submit("holder", GATE);
+    until(|| fixture.path("started").exists());
+    let holder = fixture.status("holder");
+    assert!(holder.contains("preview=not-applicable"), "{holder}");
+    assert!(holder.contains("reason=slot-available"), "{holder}");
+
+    let head_gate = GATE
+        .replace("release", "release-head")
+        .replace("started", "head-started");
+    let head_command = format!("printf 'head\n' >> order; {head_gate}; printf head");
+    let head = fixture.submit("head", &head_command);
+    fixture.submit("tail", "printf 'tail\n' >> order; printf tail");
+
+    let record_path = fixture.path(&format!("{head}.json"));
+    let queued_bytes = fs::read(&record_path).unwrap();
+    let queued: serde_json::Value = serde_json::from_slice(&queued_bytes).unwrap();
+    let preview = &queued["audit"]["admission_preview"];
+    assert!(
+        preview.is_object(),
+        "retained contended preview missing: {queued}"
+    );
+    assert_eq!(queued["audit"]["slot_occupied"], true);
+    assert!(queued["audit"]["granted_ms"].is_null(), "{queued}");
+    assert!(matches!(
+        preview["pressure"].as_str(),
+        Some("normal" | "warning" | "critical" | "unavailable")
+    ));
+    assert!(matches!(
+        preview["verdict"].as_str(),
+        Some("defer" | "insufficient_evidence")
+    ));
+    assert_eq!(preview["workload_memory"], "unknown");
+    assert!(preview["paging"]["state"].is_string(), "{preview}");
+    for key in ["head", "tail"] {
+        let status = fixture.status(key);
+        assert!(status.contains("queued reason=slot-occupied"), "{status}");
+        assert!(!status.contains("granted_ms="), "{status}");
+    }
+    let head_status = fixture.status("head");
+    assert!(head_status.contains("preview="), "{head_status}");
+    assert!(
+        head_status.contains("reason=slot-occupied"),
+        "{head_status}"
+    );
+    assert_eq!(fixture.submit("head", &head_command), head);
+    assert_eq!(fs::read(&record_path).unwrap(), queued_bytes);
+    assert!(!fixture.path("order").exists());
+
+    fs::write(fixture.path("release"), b"").unwrap();
+    assert!(fixture.wait("holder").status.success());
+    until(|| fixture.path("head-started").exists());
+    assert_eq!(fs::read(fixture.path("order")).unwrap(), b"head\n");
+    let tail = fixture.status("tail");
+    assert!(tail.contains("queued reason=slot-occupied"), "{tail}");
+    assert!(!tail.contains("granted_ms="), "{tail}");
+
+    fs::write(fixture.path("release-head"), b"").unwrap();
+    assert_eq!(successful_text(fixture.wait("head")), "head");
+    assert_eq!(successful_text(fixture.wait("tail")), "tail");
+    assert!(successful_text(fixture.command().arg("status").output().unwrap()).is_empty());
+    let settled = fs::read(&record_path).unwrap();
+    let settled_record: serde_json::Value = serde_json::from_slice(&settled).unwrap();
+    assert_eq!(&settled_record["audit"]["admission_preview"], preview);
+    assert_eq!(fixture.submit("head", &head_command), head);
+    assert_eq!(successful_text(fixture.wait("head")), "head");
+    assert!(successful_text(fixture.command().arg("status").output().unwrap()).is_empty());
+    assert_eq!(fs::read(&record_path).unwrap(), settled);
+    assert_eq!(fs::read(fixture.path("order")).unwrap(), b"head\ntail\n");
+}
+
+#[test]
 fn queued_cancellation_survives_retry_restart_and_history_pruning_without_launch() {
     let mut fixture = Fixture::new();
     fixture.submit("active-key", &held_build());
@@ -1041,8 +1114,15 @@ fn caller_cwd_path_environment_arguments_and_empty_stdin_are_preserved() {
 fn scheduler_restart_rejoins_owner_and_replays_noisy_output_and_term() {
     let mut fixture = Fixture::new();
     let script = r#"
-import os, pathlib, signal, time
+import os, pathlib, resource, signal, subprocess, sys, time
 assert os.getpgrp() == os.getpid()
+if sys.platform == 'darwin':
+    subprocess.run([sys.executable, '-c', '''
+import pathlib, resource
+memory = bytearray(32 * 1024 * 1024)
+memory[::4096] = bytes([1]) * (len(memory) // 4096)
+pathlib.Path("descendant-peak").write_text(str(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss))
+'''], check=True)
 pathlib.Path('owner').write_text(str(os.getsid(0)))
 with open('launches', 'a') as file: file.write('A\n')
 signal.signal(signal.SIGTERM, lambda *_: open('terms', 'ab').write(b'T'))
@@ -1056,6 +1136,9 @@ for fd, byte in [(1, b'O'), (2, b'E')]:
         data = memoryview(byte * 65536)
         while data: data = data[os.write(fd, data):]
 pathlib.Path('effect').write_text('finished')
+if sys.platform == 'darwin':
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    pathlib.Path('leader-peak').write_text(str(peak))
 raise SystemExit(41)
 "#;
     let rival = fixture.command().arg("serve").output().unwrap();
@@ -1091,6 +1174,7 @@ raise SystemExit(41)
     fs::write(fixture.path("release"), []).unwrap();
     let receipt = fixture.path(&format!("{id}/receipt"));
     until(|| receipt.exists());
+    let receipt_before = fs::read(&receipt).unwrap();
     assert_eq!(fs::read(fixture.path("effect")).unwrap(), b"finished");
     fixture.start();
     let result = fixture.wait("orphan-key");
@@ -1099,11 +1183,45 @@ raise SystemExit(41)
     assert_eq!(result.stdout, vec![b'O'; cap]);
     assert_eq!(&result.stderr[..cap], vec![b'E'; cap]);
     assert!(String::from_utf8_lossy(&result.stderr[cap..]).contains("output exceeded"));
-    assert!(
-        fixture
-            .status("orphan-key")
-            .contains("cancel_requested=term signalled")
-    );
+    let status = fixture.status("orphan-key");
+    assert!(status.contains("cancel_requested=term signalled"));
+    let record_path = fixture.path(&format!("{id}.json"));
+    let record_before = fs::read(&record_path).unwrap();
+    let receipt_json: serde_json::Value = serde_json::from_slice(&receipt_before).unwrap();
+    let record_json: serde_json::Value = serde_json::from_slice(&record_before).unwrap();
+    let observed = &receipt_json[1]["Exited"]["observed_memory"];
+    assert_eq!(&record_json["audit"]["observed_memory"], observed);
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(observed["kind"], "darwin_wait4_leader_max_rss");
+        let bytes = observed["bytes"].as_u64().unwrap();
+        let peak = |name| -> u64 {
+            fs::read_to_string(fixture.path(name))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let leader = peak("leader-peak");
+        let descendant = peak("descendant-peak");
+        assert!(descendant >= 32 * 1024 * 1024 && descendant > leader);
+        assert!(
+            bytes >= descendant,
+            "waited child peak missing: {bytes} < {descendant}"
+        );
+        assert!(status.contains(&format!("observed memory: Darwin wait4 peak RSS {bytes} B")));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(observed.is_null());
+        assert!(status.contains("observed memory: unavailable"));
+    }
+    assert!(status.contains("workload_memory=unknown"));
+    let by_id = fixture.command().args(["status", &id]).output().unwrap();
+    assert_eq!(successful_text(by_id), status);
+    assert_eq!(successful_text(submit(&fixture)).trim(), id);
+    assert_eq!(fixture.status("orphan-key"), status);
+    assert_eq!(fs::read(&record_path).unwrap(), record_before);
+    assert_eq!(fs::read(&receipt).unwrap(), receipt_before);
     assert_eq!(fs::read(fixture.path("terms")).unwrap(), b"T");
     assert_eq!(fs::read(fixture.path("launches")).unwrap(), b"A\n");
     assert!(!fixture.path("should-not-start").exists());
@@ -1246,7 +1364,12 @@ fn pruning_keeps_spent_identities_and_truncation_is_visible() {
     assert_eq!(truncated.stdout.len(), 4 * 1024 * 1024);
     assert!(truncated.stderr.starts_with(b"tail"));
     assert!(String::from_utf8_lossy(&truncated.stderr).contains("output exceeded"));
-    assert!(fixture.status("large-key").contains("output-truncated"));
+    let initial_status = fixture.status("large-key");
+    assert!(initial_status.contains("output-truncated"));
+    #[cfg(target_os = "macos")]
+    assert!(initial_status.contains("observed memory: Darwin wait4 peak RSS"));
+    let receipt_path = fixture.path(&format!("{id}/receipt"));
+    let receipt_before = fs::read(&receipt_path).unwrap();
 
     let mut disconnected = UnixStream::connect(fixture.path("control.sock")).unwrap();
     writeln!(
@@ -1266,7 +1389,9 @@ fn pruning_keeps_spent_identities_and_truncation_is_visible() {
     }
     let status = fixture.status("large-key");
     assert!(status.contains("exited code=9 output-expired"));
+    assert!(status.contains("observed memory: unavailable"));
     assert!(!status.contains("submitted_ms="));
+    assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
     assert!(
         fs::metadata(fixture.path(&format!("{id}.json")))
             .unwrap()
@@ -1282,11 +1407,119 @@ fn pruning_keeps_spent_identities_and_truncation_is_visible() {
     fixture.stop();
     fixture.start();
     assert_eq!(fixture.recent(), recent);
+    assert_eq!(fixture.status("large-key"), status);
     assert_eq!(fixture.submit("large-key", script), id);
     let expired = fixture.wait("large-key");
     assert_eq!(expired.status.code(), Some(125));
     assert!(String::from_utf8_lossy(&expired.stderr).contains("exited code=9 output-expired"));
     assert_eq!(fs::read(fixture.path("builds")).unwrap(), b"once");
+}
+
+#[test]
+fn recent_workload_history_matches_original_receipts_without_changing_fifo() {
+    let work = format!(
+        r#"case "$(/bin/cat workload-mode)" in
+        complete) exit 0 ;;
+        failed) dd if=/dev/zero bs=1024 count=4100 2>/dev/null; exit 9 ;;
+        signal) kill -TERM "$$"; exit 97 ;;
+        hold) printf 'match\n' >> workload-order; {GATE} ;;
+        *) exit 98 ;;
+        esac"#,
+    );
+    for with_history in [false, true] {
+        let fixture = Fixture::new();
+        let mut original = Vec::new();
+        if with_history {
+            for (mode, code) in [("complete", 0), ("failed", 9), ("signal", 143)] {
+                fs::write(fixture.path("workload-mode"), mode).unwrap();
+                let id = fixture.submit(mode, &work);
+                let result = fixture.wait(mode);
+                assert_eq!(result.status.code(), Some(code));
+                if mode == "failed" {
+                    assert_eq!(result.stdout.len(), 4 * 1024 * 1024);
+                    assert!(fixture.status(mode).contains("truncated"));
+                }
+                let receipt: serde_json::Value = serde_json::from_slice(
+                    &fs::read(fixture.path(&format!("{id}/receipt"))).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(receipt[0]["id"], id);
+                original.push(receipt[1]["Exited"].clone());
+            }
+            fixture.submit("foreign", "exit 8");
+            assert_eq!(fixture.wait("foreign").status.code(), Some(8));
+        }
+
+        fs::write(fixture.path("workload-mode"), "hold").unwrap();
+        let held = fixture.submit("held", &work);
+        until(|| fixture.path("started").exists() && fixture.status("held").contains("running"));
+        let queued = fixture.submit("same-invocation", &work);
+        let unrelated = fixture.submit("cold", "printf 'cold\n' >> workload-order");
+        let recent = fixture.recent();
+        let details = |id: &str| {
+            let mut lines = recent.lines();
+            let row = lines.find(|line| line.starts_with(id)).unwrap();
+            (row, lines.next().unwrap())
+        };
+        let (held_row, held_history) = details(&held);
+        let (queued_row, queued_history) = details(&queued);
+        let (unrelated_row, unrelated_history) = details(&unrelated);
+        assert!(held_row.contains(" running ") && queued_row.contains(" queued "));
+        assert!(unrelated_row.contains(" queued "));
+        assert_eq!(held_history, queued_history);
+        assert!(held_history.contains("admission_effect=none"));
+        assert!(unrelated_history.contains("unknown (no matching retained receipts)"));
+        if with_history {
+            assert!(
+                held_history.contains(
+                    "3 receipts (1 exited zero, 1 failed, 1 signalled; TERM accepted on 0)"
+                )
+            );
+
+            let observed_peaks: Vec<_> = original
+                .iter()
+                .filter_map(|receipt| receipt["observed_memory"]["bytes"].as_u64())
+                .collect();
+            let sample_count = observed_peaks.len();
+            assert!(held_history.contains(&format!(
+                "({sample_count}/3 samples; leader and waited descendants)"
+            )));
+            if let Some(peak) = observed_peaks.iter().max() {
+                assert!(held_history.contains(&format!("wait4 peak RSS {peak} bytes")));
+            } else {
+                assert!(held_history.contains("wait4 peak RSS unknown"));
+            }
+
+            let recorded_wall: Vec<_> = original
+                .iter()
+                .filter_map(|receipt| {
+                    let started = receipt["started_ms"].as_u64().filter(|start| *start != 0)?;
+                    receipt["finished_ms"].as_u64()?.checked_sub(started)
+                })
+                .collect();
+            assert!(
+                held_history.contains(&format!("({}/3 samples); missing=", recorded_wall.len()))
+            );
+            if let Some(max) = recorded_wall.iter().max() {
+                assert!(held_history.contains(&format!("recorded wall max {max} ms")));
+            }
+        } else {
+            assert!(held_history.contains("unknown (no matching retained receipts)"));
+        }
+
+        assert_eq!(
+            fs::read(fixture.path("workload-order")).unwrap(),
+            b"match\n"
+        );
+        fs::write(fixture.path("release"), []).unwrap();
+        assert!(fixture.wait("held").status.success());
+        assert!(fixture.wait("same-invocation").status.success());
+        assert!(fixture.wait("cold").status.success());
+        assert_eq!(
+            fs::read(fixture.path("workload-order")).unwrap(),
+            b"match\nmatch\ncold\n"
+        );
+    }
 }
 
 #[test]
@@ -1397,10 +1630,10 @@ fn verified_reboot_bounds_capture_retention_without_inventing_an_outcome() {
     assert_eq!(fixture.wait("seed").status.code(), Some(7));
     // Prepare synthetic disk images for both sides of the reboot release commit.
     fixture.stop();
-    let [fresh, durable, unreadable, exact, attested] =
-        ["a", "b", "c", "d", "e"].map(|letter| letter.repeat(32));
+    let [fresh, durable, unreadable, exact, attested, late] =
+        ["a", "b", "c", "d", "e", "f"].map(|letter| letter.repeat(32));
 
-    for (index, id) in [&fresh, &durable, &unreadable, &exact, &attested]
+    for (index, id) in [&fresh, &durable, &unreadable, &exact, &attested, &late]
         .into_iter()
         .enumerate()
     {
@@ -1413,7 +1646,8 @@ fn verified_reboot_bounds_capture_retention_without_inventing_an_outcome() {
                 record["release_boot"] = current_boot.clone();
                 json!("VerifiedReboot")
             };
-            record["release"] = json!({"origin": origin, "released_ms": 3});
+            let released_ms = if id == &late { 1 } else { 3 };
+            record["release"] = json!({"origin": origin, "released_ms": released_ms});
         }
         fs::write(
             root.join(format!("{id}.json")),
@@ -1453,14 +1687,48 @@ fn verified_reboot_bounds_capture_retention_without_inventing_an_outcome() {
     );
     assert!(!root.join("release-intent").exists());
     let recent = fixture.recent();
-    for id in [&fresh, &durable] {
+    for id in [&fresh, &durable, &late] {
         assert!(recent.contains(&format!("{id} launch-unknown (slot released)")));
     }
     for id in [&unreadable, &attested] {
         assert!(!recent.contains(id));
     }
 
+    let fill = 16 - recent.lines().count();
+    assert!((1..16).contains(&fill));
     for index in 0..16 {
+        if index == fill {
+            let full = fixture.recent();
+            assert_eq!(full.lines().count(), 16);
+            assert!(full.lines().last().unwrap().starts_with(&late));
+            let newest = fixture.status(&format!("newer-{}", index - 1));
+            let finished = audit_number(&newest, "finished_ms") + 1;
+            fs::write(
+                root.join(&late).join("receipt"),
+                serde_json::to_vec(&receipt(&late, finished)).unwrap(),
+            )
+            .unwrap();
+            let result = wait(&fixture, &late);
+            assert_eq!(
+                (
+                    result.status.code(),
+                    result.stdout.as_slice(),
+                    result.stderr.as_slice()
+                ),
+                (Some(17), b"original".as_slice(), b"diagnostic".as_slice())
+            );
+            let settled = fixture.recent();
+            assert!(settled.starts_with(&format!("{late} exited code=17")));
+            assert_eq!(settled.lines().count(), 16);
+            assert_eq!(
+                settled
+                    .lines()
+                    .filter(|line| line.starts_with(&late))
+                    .count(),
+                1
+            );
+            assert!(read(&late)["audit"].is_object());
+        }
         let key = format!("newer-{index}");
         fixture.submit(&key, "true");
         assert!(fixture.wait(&key).status.success());
@@ -1829,11 +2097,10 @@ fn explicit_cancel_of_live_leader_records_real_signal_and_output() {
     assert_eq!(result.status.code(), Some(143));
     assert_eq!(result.stdout, b"before");
     assert_eq!(result.stderr, b"diagnostic");
-    assert!(
-        fixture
-            .status("active-key")
-            .contains("signaled signal=15 cancel_requested=term signalled")
-    );
+    let status = fixture.status("active-key");
+    assert!(status.contains("signaled signal=15 cancel_requested=term signalled"));
+    #[cfg(target_os = "macos")]
+    assert!(status.contains("observed memory: Darwin wait4 peak RSS"));
     let stopped = successful_text(fixture.request("cancel", "active-key").output().unwrap());
     assert!(stopped.contains("signaled signal=15 cancel_requested=term signalled"));
     assert_eq!(fixture.submit("active-key", script), id);
@@ -1906,7 +2173,10 @@ fn explicit_cancel_reaches_pipe_closed_helper_after_leader_exit_only_once() {
     }
     thread::sleep(Duration::from_millis(200));
     assert_eq!(fs::read(fixture.path("terms")).unwrap(), b"term\n");
-    assert!(fixture.status("active-key").contains(" cancelling "));
+    let held_status = fixture.status("active-key");
+    assert!(held_status.contains(" cancelling "));
+    assert!(!held_status.contains("observed memory:"));
+    assert!(!fixture.path(&format!("{id}/receipt")).exists());
     assert!(fixture.status("next-key").contains(" queued "));
 
     fs::write(fixture.path("release"), b"").unwrap();

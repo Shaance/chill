@@ -71,8 +71,10 @@ def instrument(repo, copy):
     )
 
 
-def build(copy):
-    target = Path(os.environ.get("WC_PROOF_TARGET_DIR", copy / "target")).resolve()
+def build(copy, *, target=None):
+    if target is None:
+        target = os.environ.get("WC_PROOF_TARGET_DIR", copy / "target")
+    target = Path(target).resolve()
     subprocess.run(
         ["cargo", "build", "--locked", "--offline", "--jobs", "2", "--target-dir", str(target)],
         cwd=copy,

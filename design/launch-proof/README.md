@@ -98,3 +98,48 @@ While the launch worker is unjoined, the owner answers only over the existing pr
 Run the pinned Z3 check above. For the [real owner boundaries](../code-proof/README.md#private-attempt-owner-w1w3), run `cargo test --locked --test attempt_owner owner_receipt` from the repository root. The fixture uses the actual owner binary entry with a private fixture issuer. It counts zero starts after pre-GO launcher loss, one actual start and exact noisy-output prefixes after post-GO launcher loss, and an absent receipt after owner loss. It rejects a stale nonce that shares the short socket locator. The query that delivers a buffered GO after issuer loss exercises a distinct modeled race. The post-GO fixture kills the issuer after the workload has started.
 
 The [normal owner integration checks](../code-proof/attempt-owner-integration.md) exercise `Storage::grant` persisting the nonce before `Scheduler::advance` calls `start`, and `Scheduler::replay` reading exact receipts without recovering launch authority. The executable cuts check durable adoption, retained output and unresolved slot behavior through the CLI. The inductive proof assumes those durable storage boundaries and establishes safety for a single grant. Host reboot, physical power loss and eventual receipt availability require separate evidence.
+
+## Two pending release decisions
+
+The [pair reservation model](../queue-proof/QueueReservationsPair.tla)
+inherits an atomic `Reconcile(j)`. The existing [release fault drill](../code-proof/release_faults.py)
+exercises two exact pending markers and recovery through the executable. The
+[two-intent check](pair_release_intent.smt2) starts with A and B already held
+and tests the earlier cut where both release decisions can still be pending.
+
+The check keeps three facts separate for each job: an exact durable pending
+intent, a terminal decision that can be absent, visible or durable, and the
+held slot. Terminal decision authority can come from an authenticated operator
+attestation even if the execution result is unknown. A pending marker or a
+visible rename by itself cannot release the slot. The crash has one cut and
+retains each visible decision or drops it independently. Replay preserves the
+held slots and pending intents. Confirming a surviving visible decision means
+making that exact decision durable before retiring its slot.
+
+The witness begins B then A, crashes with both pending and held, replays,
+confirms and retires A while B is still held and pending, then settles B. Depth
+10 covers two jobs, one crash and one symbolic stale attempt tag. P1 guards
+decision durability before freeing or discarding an intent at confirmation.
+P2 follows pending B across A's operations, crash and replay. P3 lets a legacy
+scalar affect only the exact retained attempt with a durable decision. Missing,
+stale, corrupt or mixed data grants no authority. The check classifies scalar
+inputs symbolically. It does not exercise parsing or a storage format.
+
+Run from the repository root with the CLI from the pinned
+`z3-solver==4.13.4.0` distribution. Set `z3_cli` to that executable.
+
+```sh
+python3 -B design/launch-proof/check-pair-release-intent.py "$z3_cli"
+```
+
+The three stable counterexample queries must be unsatisfiable. The positive
+witness and four deliberately corrupted transitions must be satisfiable.
+The checker requires the exact case labels and results, an empty diagnostic
+stream, and a successful solver exit.
+Corruptions overwrite pending B on A's begin, clear pending B on A's
+retirement, clear A's intent before durability, or apply A's scalar to B. The
+first three carry the damage through a crash and replay.
+
+This is a bounded design check for two simultaneously pending releases.
+It does not establish that the seed is reachable from an arbitrary earlier runtime state, distinguish storage formats, or prescribe
+whether a future implementation should serialize writes.

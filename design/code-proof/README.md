@@ -14,7 +14,7 @@ Run the clean, mutant, and restored checks using [the repository verification sk
 | Spawn once, with possible uncertainty | `Scheduler::advance` passes the move-only grant to [`attempt_owner::start`](../../src/execution/attempt_owner.rs). Outer startup errors precede transmission of the private identity and invocation, so the scheduler can durably settle them as `SpawnFailed`. The owner validates the durable nonce, reserves one directory, and prepares the captures before READY. `Ready::go` consumes the private endpoint. The owner requires GO before launching the workload once. Uncertain handoff or owner loss can leave a grant with no receipt. Restart reconstructs no permit. |
 | Commit a result and admit the next request | [`Running::finished`](../../src/execution.rs) requires completed captures, a reaped leader, and process-group absence. The owner writes the original outcome and both capture manifests. [`Scheduler::accept_receipt`](../../src/scheduler.rs) persists the exact receipt's result before dropping the hold. |
 | Observe leader exit while retaining ownership | [`owned_group.py`](owned_group.py) maps a private group to `posix_spawn(setpgroup=0)`, repeatable exit observation to `waitid(WNOWAIT)`, and consuming the child identity to one `waitpid`. [`OwnedGroup::finished`](../../src/execution/owned_group.rs) observes without reaping and checks group absence after reap. |
-| Fence an unknown launch across restart | [`Scheduler::replay`](../../src/scheduler.rs) abandons queued requests and rejects multiple unresolved grants. It can read the exact owner receipt, rejoin the owner, apply verified reboot evidence, or keep the slot held. An unavailable owner reports `cannot_verify` for a nonce-bearing grant and blocks fresh submissions until durable evidence or an operator release. |
+| Fence an unknown launch across restart | [`Scheduler::replay`](../../src/scheduler.rs) abandons queued requests and rejects conflicting unresolved grants. A valid pair with an exact grant-time link may drain after restart at capacity one. It can read the exact owner receipt, rejoin the owner, apply verified reboot evidence, or keep the slot held. An unavailable owner reports `cannot_verify` for a nonce-bearing grant and blocks fresh submissions until durable evidence or an operator release. |
 
 ## Historical M1 result
 
@@ -31,11 +31,17 @@ M1 never consumes external completion evidence to clear an unknown grant. It kee
 
 After `cargo build --locked`, run `python3 -B design/code-proof/release_faults.py target/debug/chill`. The drill injects file-sync errors, errors on both sides of intent and decision rename, and a failed intent unlink. Passive observation preserves the record and offer. It checks that all 16 results retain output after an audit-less release and that clean startup replays a release with its inode unchanged even when job-record writes fail.
 
-Storage syncs one `release-intent` job ID before attempting a new decision. An intent rename that returned an error still requires a fresh intent write. The job record alone carries the decision. After syncing the decision, the scheduler can clear the hold and storage attempts to unlink the intent. If unlink fails, a later release must durably replace that stale intent before it can write its own decision. Startup repairs only a surviving intent before listening. It rewrites a visible decision and refuses to listen if that fails. With a bare grant it keeps the hold and issues a fresh offer. A repeat of an acknowledged offer leaves the current holder alone. These checks exercise injected I/O errors and process restarts with atomic same-directory rename and file and directory sync on host-local storage. Physical power loss is outside their coverage.
+Storage syncs an exact marker in `release-intents/<job-id>` before attempting a new decision. The job record carries the release decision and the marker binds its job ID and nonce. An intent rename that returned an error requires a fresh write. The scheduler can free that hold and unlink its marker only after the exact decision is durable. Failed cleanup leaves a stale marker for that job without preventing another job from recording its own intent.
+
+Before listening, startup validates the complete grant and marker image. It repairs only a matching decision and refuses to listen if confirmation fails. A pending marker with just a bare grant keeps the hold and requires a fresh offer. The legacy scalar `release-intent` migrates to its exact per-job marker. Startup syncs that marker and its parent before removing and syncing the old scalar. Matching migration records may coexist. Malformed, unmatched or contradictory markers are preserved and fail closed. These checks cover injected I/O errors and process restarts on host-local storage. Physical power loss is outside their coverage.
 
 `Storage::grant` saves the startup boot evidence with the one-shot grant. `Scheduler::replay` compares a fresh OS sample with that exact record before releasing for reboot. The scheduler's Rust test injects same boot, changed boot on another host, absent current evidence, a legacy grant, and a grant with a surviving intent but no decision. A changed boot on the original host opens capacity when there is no interrupted intent for that grant. This exercises the storage decision with synthetic evidence. Physical reboot and power loss are separate gates.
 
 The current [release fault drill](release_faults.py) restarts the fixture, rejects an old offer, and checks that retrying an acknowledged release cannot clear B's hold. The [late-receipt integration test](../../tests/m1.rs) suspends only its fixture owner, uses `unsupervisable_owner_offer_is_withdrawn_and_late_receipt_preserves_release` to check both retired offers, and verifies that late A preserves its saved decision while B's grant stays unchanged.
+
+The same drill checks that the supplied uninstrumented binary migrates a legacy marker while preserving its hold and record. It checks that the binary's digest is unchanged across the run. The scratch-only variation permits two grants, alongside the production capacity of one. It queues distinct jobs through the CLI, pins both real fixture owners, injects simultaneous pending releases, and restarts at before-rename, visible-decision, and post-sync cleanup cuts. It checks exact bytes across refusal of two unmarked grants, legacy migration and malformed identity controls. The uninstrumented capacity-one binary rejoins both exact owners on the unchanged linked image and leaves a fresh third job queued. The drill then replays original captures from both owners. A scratch mutant that overwrites B's marker while writing A must fail the coexistence assertion. The normal build exposes no capacity setting.
+
+[The two-intent model](../launch-proof/pair_release_intent.smt2) explores two already-held jobs through ten transitions and one crash. It motivated the independent marker cuts. The executable fault drill is the implementation check, with runtime results recorded separately.
 
 In a disposable copy, replace `hold.offer.as_deref() == Some(&offer)` in `Scheduler::release` with `hold.offer.is_some()`. Run `cargo test --locked --test m1 unsupervisable_owner_offer_is_withdrawn_and_late_receipt_preserves_release`. The pre-restart offer now succeeds where the test requires exit 1. Remove host equality from `BootEvidence::verifies_reboot` and run `cargo test --locked replay_releases_only_a_verified_new_boot_of_the_original_host`. The changed boot on another host now releases the slot where the test requires a hold.
 
@@ -52,6 +58,8 @@ Run `python3 -u design/code-proof/owned_group.py`. The same command runs in the 
 On macOS 27.0 (26A428), arm64, Python 3.15.0, both `waitid(P_PID, WEXITED | WNOHANG | WNOWAIT)` calls returned the same leader exit record. The records were `CLD_EXITED` with status 23 and `CLD_KILLED` with status 15 (`SIGTERM`). In both cases `killpg(pgid, 0)` returned `EPERM` with only the unreaped leader left and `ESRCH` after `waitpid` returned the matching result. A second `waitpid` returned `ECHILD`. In the normal exit case both captured streams reached EOF while the leader had exited and a live member still held the group. That member is also a direct child of the probe so the probe can reap it.
 
 The unreaped leader retains its PID in this parent-child relationship. A zombie-only group can still produce a group lookup result other than `ESRCH`. The gate accepts success or `EPERM` in that state, requires success with a live fixture member, and checks for `ESRCH` immediately after the final reap. `EPERM` can also reflect signal permissions, and neither success nor `EPERM` counts live members. Pipe EOF only describes the pipes. After reap the numeric ID has no ownership proof, and the final lookup is a snapshot. The probe does not force PID reuse, cover members that leave the group, or establish ownership across coordinator restart.
+
+The current macOS probe consumes the final status with exact-PID `wait4(WNOHANG)`, the same primitive as the attempt owner. It checks that a running leader gives no reap, both earlier probes preserve the pin, the final normal and signalled exits decode correctly, and the next reap gets `ECHILD`. A positive `ru_maxrss` belongs to this wait result. Linux still uses `waitpid` in the probe and records no build memory. The hosted `scheduler_restart_rejoins_owner_and_replays_noisy_output_and_term` Rust test additionally checks that a waited child's resident allocation reaches the macOS attempt receipt and that the same value reaches keyed status after scheduler restart and replay. The closed-pipe helper regression checks that the receipt and memory stay unpublished while the helper keeps the slot. No new admission rule, aggregate memory estimate, or proof of runtime headroom follows from these checks.
 
 To check that consuming the first observation breaks the probe, run the same fixture through stdin with `WNOWAIT` removed. Expect a nonzero exit at the second observation with `ECHILD`. All children have bounded waits. Cleanup signals only unreaped direct children by positive PID and reaps them.
 
@@ -221,3 +229,116 @@ power rows to cover complete, darkwake-only, stale, out-of-order and
 wall-adjusted evidence. Simulated clocks also cover sleep longer than the
 awake budget, DarkWake without full wake, and a stop-only interval. CI runs
 only synthetic checks.
+
+## Submission pressure preview
+
+The [scheduler fixture](../../src/scheduler/admission_preview_tests.rs) checks
+that a reachable owner holds the single slot while requests keep their order.
+It reads the saved preview after missing evidence, counter rollback, failed
+acceptance and scheduler replay. The CLI fixture checks serial launch and
+byte-stable replay of the same key.
+
+```sh
+cargo test --locked --bin chill accepted_preview_keeps_rollback_and_missing_evidence_out_of_grant_authority
+cargo test --locked --bin chill admission_preview::tests
+cargo test --locked --bin chill recovery_reply_keeps_legacy_json_and_full_width_preview_duration
+cargo test --locked --test m1 contended_preview_preserves_fifo_and_replay_evidence
+```
+
+On macOS, `sh design/code-proof/pressure-decision.sh` runs the scheduler
+fixture and two shared pressure controls in disposable source trees:
+
+- Replacing the trusted floor with a rejected counter sample yields a false
+  increase of 10 swap-out pages for a request still below that floor.
+- Installing the prospective sampler before the record write lets a failed
+  submission affect the next comparison. The fixture expects an increase of
+  one page relative to the last accepted sample.
+
+## Grant-time disk floor
+
+The opt-in queue policy in [Usage](../../docs/usage.md#set-an-optional-disk-floor)
+is checked by the scheduler before taking the FIFO head. The wait reason is
+held in memory only. It is absent from the default and terminal job replies.
+
+Run `cargo test --locked --offline --test m1 disk_floor` on macOS and Linux.
+The fixture requests a floor above the filesystem's reported capacity and
+tests a passing first path and a missing second path. A keyless caller
+that departs while blocked does no work. The fixture creates the missing
+path without another client request and observes the original head running first,
+including while ingress is paused. To check the autonomous retry falsifier,
+replace `self.disk_admission.retry_in()` with `None::<Duration>` in
+`Scheduler::run` in a disposable copy. Then run the same
+`disk_floor_retries_the_fifo_head_without_client_activity_even_while_paused`
+test. It must fail at the bounded filesystem-only observation with
+`disk-blocked head did not wake without a client`.
+
+Run `cargo test --locked --offline --test m1 losing_the_configured_volume`
+for the active-owner, missing-volume and cancellation check. Neither fixture
+fills a volume or changes host settings.
+
+
+### Configured Cargo overlap at the real CLI boundary
+
+Run `python3 design/code-proof/overlap_cli.py` from this checkout with the
+locked Cargo dependencies available offline. The fixture compiles once into
+its own short temporary directory. Only the grant-specific clock, pressure,
+paging and CPU read is substituted in the disposable source copy. A second
+injection stalls one specific PATH inspection in the worker test. The normal
+CLI, durable grant and nonce-bound attempt owner run unchanged.
+
+A trusted shell stands in for the configured Cargo proxy. Two gated commands
+use `cargo build --offline --locked --jobs 2 --bin NAME --target-dir ABS`
+with separate workspaces and targets. The shell checks each argument in order.
+The fitting profile requires distinct grants before either gate opens, with
+each workspace first in its own arm and with concurrent submissions in a
+separate arm. With the same evidence, the smaller memory budget and
+the stricter CPU reserve each keep the second job queued until the first
+settles. Each arm checks one start per key, nonce-bound receipts and exact
+exit and byte replay. The fitting arm submits two first-seen jobs
+concurrently with the trusted alias in position 13 of 43 PATH entries.
+The stalled lookup arm checks that ordinary status and another
+eligible submission still work, and that the shadow driver cannot inherit
+the configured estimate. The extra-option arm verifies that an unrecognized
+`--features` invocation waits and then runs serially with its arguments intact.
+This is a deterministic admission and custody check.
+Real Cargo costs, capacity calibration and foreground response require
+separate macOS field evidence.
+
+For the separate stock-tool check, use a verified stock Chill executable with
+the configured-overlap code, in an authorized macOS window. Keep your normal
+PATH with the installed rustup Cargo proxy. Supply the accepted CPU and paging
+reserves to the fixture:
+
+    python3 design/code-proof/overlap_cargo.py /absolute/path/to/chill \
+      --min-cpu-idle "$idle_basis_points" \
+      --max-swap-in "$swap_in_bytes_per_second" \
+      --max-swap-out "$swap_out_bytes_per_second"
+
+This runs two independent, dependency-free Cargo projects with separate
+targets. Both real build scripts must reach their gates while both exact
+grants remain held. The script checks exit, captures, replay and receipt
+identities without replacing a kernel reading. Job flags and example
+memory/disk reserves are fixture inputs. This does not calibrate real
+workload capacity or exercise Cargo's default internal parallelism.
+
+Run the same command with `--fail-after-grant` for the failure control. It
+raises a deliberate error after the first real durable grant, independently
+opens each owned gate, observes exact settlement and owner-socket retirement,
+and reaps the fixture daemon. The control passes only when it sees the
+original error and proves cleanup. On uncertain cleanup, either drill keeps
+its scratch directory. After opening the gates, the fixture can ask Chill to
+cancel each confirmed and unsettled key once within the remaining cleanup
+window. It reaps its daemon only after exact settlement and owner-socket
+retirement. Run `python3 -B design/code-proof/check-overlap-cleanup.py` to
+check these decisions without starting a daemon or workload.
+
+If cleanup reports that it left a daemon untouched, keep the reported state
+directory. Use the reported binary with that directory as `CHILL_STATE_DIR`.
+Run `status ID` for the reported fixture keys. If the original fixture
+daemon is still serving that directory, use `cancel ID` for a confirmed
+fixture job that remains active. A cancellation reply does not prove exit.
+Check the terminal records, matching receipts and retired owner sockets
+before stopping the verified fixture daemon or removing the directory.
+The reported daemon PID identifies what the fixture launched. Verify its
+current identity before any action. Leave the state intact if ownership or
+settlement remains uncertain.

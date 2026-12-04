@@ -1,0 +1,65 @@
+State 1: <Initial predicate>
+/\ phase = <<"Queued", "Queued", "Queued">>
+/\ sample = "Missing"
+/\ cooldown = 0
+/\ execution = <<"Unspawned", "Unspawned", "Unspawned">>
+/\ class = <<"Known", "Known", "Known">>
+/\ reserved = {}
+/\ up = TRUE
+/\ evidence = {}
+/\ held = {}
+
+State 2: <DurablyGrant line 35, col 5 to line 42, col 75 of module QueueReservations>
+/\ phase = <<"Granted", "Queued", "Queued">>
+/\ sample = "Missing"
+/\ cooldown = 0
+/\ execution = <<"Unspawned", "Unspawned", "Unspawned">>
+/\ class = <<"Known", "Known", "Known">>
+/\ reserved = {1}
+/\ up = TRUE
+/\ evidence = {}
+/\ held = {}
+
+State 3: <Spawn line 45, col 13 to line 47, col 89 of module QueueReservations>
+/\ phase = <<"Granted", "Queued", "Queued">>
+/\ sample = "Missing"
+/\ cooldown = 0
+/\ execution = <<"Running", "Unspawned", "Unspawned">>
+/\ class = <<"Known", "Known", "Known">>
+/\ reserved = {1}
+/\ up = TRUE
+/\ evidence = {}
+/\ held = {}
+
+State 4: <ObserveHealthy line 91, col 19 to line 93, col 88 of module QueueReservations>
+/\ phase = <<"Granted", "Queued", "Queued">>
+/\ sample = "Healthy"
+/\ cooldown = 0
+/\ execution = <<"Running", "Unspawned", "Unspawned">>
+/\ class = <<"Known", "Known", "Known">>
+/\ reserved = {1}
+/\ up = TRUE
+/\ evidence = {}
+/\ held = {}
+
+State 5: <DurablyGrant line 35, col 5 to line 42, col 75 of module QueueReservations>
+/\ phase = <<"Granted", "Granted", "Queued">>
+/\ sample = "Healthy"
+/\ cooldown = 0
+/\ execution = <<"Running", "Unspawned", "Unspawned">>
+/\ class = <<"Known", "Known", "Known">>
+/\ reserved = {1, 2}
+/\ up = TRUE
+/\ evidence = {}
+/\ held = {}
+
+State 6: <Spawn line 45, col 13 to line 47, col 89 of module QueueReservations>
+/\ phase = <<"Granted", "Granted", "Queued">>
+/\ sample = "Healthy"
+/\ cooldown = 0
+/\ execution = <<"Running", "Running", "Unspawned">>
+/\ class = <<"Known", "Known", "Known">>
+/\ reserved = {1, 2}
+/\ up = TRUE
+/\ evidence = {}
+/\ held = {}

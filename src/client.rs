@@ -12,8 +12,9 @@ use std::{
 use crate::{
     execution::now_ms,
     protocol::{
-        Admission, AdmissionWaitReason, Capture, Invocation, Outcome, Owner, RecentStatus,
-        Recovery, Release, ReleaseOrigin, Reply, Request, Status, TermAttempt, check_id,
+        Admission, AdmissionPreview, AdmissionWaitReason, Capture, HistoryMeasurement, Invocation,
+        ObservedMemory, Outcome, Owner, Paging, Pressure, PreviewVerdict, RecentStatus, Recovery,
+        Release, ReleaseOrigin, Reply, Request, Status, TermAttempt, WorkloadHistory, check_id,
         read_frame, send_frame,
     },
     server::{SOCKET, TIMEOUT},
@@ -175,6 +176,7 @@ pub fn observe(root: &Path, args: &[OsString], waiting: bool) -> io::Result<i32>
             audit,
             recovery,
             admission_wait,
+            overlap_wait,
             ..
         } = reply
         else {
@@ -205,6 +207,11 @@ pub fn observe(root: &Path, args: &[OsString], waiting: bool) -> io::Result<i32>
                     print!(" {label}={timestamp}");
                 }
             }
+            if let Some(preview) = audit.admission_preview {
+                print_admission_preview(preview);
+            } else {
+                print!(" preview=unrecorded");
+            }
         }
         if let Some(wait) = admission_wait {
             let (label, free) = match wait.reason {
@@ -219,11 +226,27 @@ pub fn observe(root: &Path, args: &[OsString], waiting: bool) -> io::Result<i32>
                 print!(" free_bytes={free}");
             }
         }
+        if let Some(wait) = overlap_wait {
+            print!(
+                " overlap_wait={} overlap_checked_at_ms={} overlap_retry={}",
+                wait.reason.label(),
+                wait.checked_at_ms,
+                wait.reason.retry()
+            );
+        }
         if let Some(Recovery::Released(release)) = &recovery {
             print!(" {}", describe_release(release));
         }
         print!(" owner={}", Owner::label(owner.as_ref(), &id, &status));
         println!();
+        if matches!(status, Status::Exited { .. }) {
+            match audit.and_then(|audit| audit.observed_memory) {
+                Some(ObservedMemory::DarwinWait4LeaderMaxRss { bytes }) => println!(
+                    "observed memory: Darwin wait4 peak RSS {bytes} B (leader and waited descendants)"
+                ),
+                None => println!("observed memory: unavailable"),
+            }
+        }
         if let Some(Recovery::Offer(offer)) = recovery {
             if audit.is_some_and(|audit| audit.started_ms.is_some()) {
                 println!(
@@ -241,6 +264,45 @@ pub fn observe(root: &Path, args: &[OsString], waiting: bool) -> io::Result<i32>
             println!("chill release {id} {offer}");
         }
         Ok(0)
+    }
+}
+
+fn print_admission_preview(preview: AdmissionPreview) {
+    let verdict = match preview.verdict {
+        PreviewVerdict::NotApplicable => "not-applicable",
+        PreviewVerdict::Defer => "defer",
+        PreviewVerdict::InsufficientEvidence => "insufficient-evidence",
+    };
+    let pressure = match preview.pressure {
+        Pressure::Normal => "normal",
+        Pressure::Warning => "warning",
+        Pressure::Critical => "critical",
+        Pressure::Unavailable => "unavailable",
+    };
+    let paging = match preview.paging {
+        Paging::Unavailable => "unavailable",
+        Paging::NoBaseline => "no-baseline",
+        Paging::Stale => "stale",
+        Paging::Rollback => "rollback",
+        Paging::Observed { .. } => "observed",
+    };
+    let workload = match preview.workload_memory {
+        crate::protocol::WorkloadMemory::Unknown => "unknown",
+    };
+    print!(" preview={verdict} pressure={pressure} paging={paging} workload_memory={workload}");
+    if let Some(sample_mono_us) = preview.sample_mono_us {
+        print!(" sample_mono_us={sample_mono_us}");
+    }
+    if let Paging::Observed {
+        window_start_mono_us,
+        window_us,
+        swap_in_pages,
+        swap_out_pages,
+    } = preview.paging
+    {
+        print!(
+            " paging_start_mono_us={window_start_mono_us} paging_window_us={window_us} swap_in_pages={swap_in_pages} swap_out_pages={swap_out_pages}"
+        );
     }
 }
 
@@ -298,8 +360,48 @@ fn recent(root: &Path) -> io::Result<i32> {
             print!(" reason=unknown wait_ms=unknown");
         }
         println!();
+        if let Some(history) = job.workload_history {
+            print_workload_history(history);
+        }
     }
     Ok(0)
+}
+
+fn print_workload_history(history: WorkloadHistory) {
+    let WorkloadHistory {
+        exited_zero,
+        failed,
+        aborted,
+        term_accepted,
+        rss_samples,
+        wall_samples,
+        peak_wait4_rss_bytes,
+        max_recorded_wall_ms,
+        latest_recorded_wall_ms,
+    } = history;
+    let total = u16::from(exited_zero) + u16::from(failed) + u16::from(aborted);
+    if total == 0 {
+        println!(
+            "  workload history unknown (no matching retained receipts); admission_effect=none"
+        );
+        return;
+    }
+
+    let measurement = |sample: Option<HistoryMeasurement>, unit: &str| {
+        sample.map_or_else(
+            || "unknown".into(),
+            |HistoryMeasurement { value, lower_bound }| {
+                let bound = if lower_bound { " (lower bound)" } else { "" };
+                format!("{value} {unit}{bound}")
+            },
+        )
+    };
+    println!(
+        "  workload history exact invocation: {total} receipts ({exited_zero} exited zero, {failed} failed, {aborted} signalled; TERM accepted on {term_accepted}); wait4 peak RSS {} ({rss_samples}/{total} samples; leader and waited descendants); recorded wall max {} latest {} ({wall_samples}/{total} samples); missing=tree-peak,io,disk-high-water,warm-cold,class-prior; admission_effect=none",
+        measurement(peak_wait4_rss_bytes, "bytes"),
+        measurement(max_recorded_wall_ms, "ms"),
+        measurement(latest_recorded_wall_ms, "ms"),
+    );
 }
 
 pub fn cancel(root: &Path, args: &[OsString]) -> io::Result<i32> {

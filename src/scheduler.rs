@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::File,
     io::{self, Write},
     process::Child,
@@ -8,6 +8,7 @@ use std::{
 };
 
 use crate::{
+    admission_preview::Sampler,
     caller::Caller,
     disk_admission::DiskAdmission,
     execution::{
@@ -15,12 +16,15 @@ use crate::{
         now_ms,
     },
     history::History,
+    host_memory,
+    overlap::{Classified, Classifier, Overlap},
     protocol::{
-        Admission, Audit, Capture, Invocation, Owner, Phase, RecentJob, RecentStatus, Recovery,
-        Release, ReleaseOrigin, Reply, Request, Status, check_id,
+        Admission, Audit, Capture, Invocation, OverlapWait, OverlapWaitReason, Owner, Phase,
+        RecentJob, RecentStatus, Recovery, Release, ReleaseOrigin, Reply, Request, Status,
+        WorkloadHistory, check_id,
     },
     recovery::BootEvidence,
-    storage::{Record, Storage, random},
+    storage::{GrantSlot, PairedGrant, Record, Storage, random},
 };
 
 mod holder;
@@ -28,6 +32,7 @@ use holder::{Holder, HolderState, Observation};
 
 const OWNER_POLL: Duration = Duration::from_millis(100);
 const MAX_QUEUED: usize = 32;
+const ADMISSION_CAPACITY: usize = 1;
 
 pub struct Response {
     pub reply: Reply,
@@ -43,13 +48,32 @@ impl Response {
     }
 }
 
-pub type Mail = (Request, Option<u32>, Option<Caller>, Sender<Response>);
+pub type Mail = (
+    Request,
+    Option<u32>,
+    Option<Caller>,
+    Option<Classified>,
+    Sender<Response>,
+);
 
 struct Queued {
     id: String,
     record: Record,
     invocation: Invocation,
     caller: Option<Caller>,
+    classified: Option<Classified>,
+}
+
+enum LaunchPlan {
+    Standard,
+    Reserved(Classified),
+}
+
+enum GrantCheck {
+    Ready(LaunchPlan),
+    Disk,
+    KeepPrevious,
+    Defer(OverlapWaitReason, Option<u64>),
 }
 
 enum LateReceipt {
@@ -63,59 +87,59 @@ pub struct Scheduler {
     admission: Option<Admission>,
     waiting: VecDeque<Queued>,
     cancellation_pending: HashSet<String>,
-    holder: Option<Holder>,
+    holders: BTreeMap<String, Holder>,
     owners: Vec<Child>,
     boot: Option<BootEvidence>,
     history: History,
+    admission_preview: Sampler,
     disk_admission: DiskAdmission,
+    overlap: Option<Overlap>,
+    overlap_wait: Option<(String, String, OverlapWait)>,
 }
 
 impl Scheduler {
     pub fn replay(storage: Storage, boot: Option<BootEvidence>) -> io::Result<Self> {
         let admission = storage.admission()?;
-        let disk_admission = DiskAdmission::load(storage.root())?;
-        let interrupted = storage.release_intent()?;
-        if let Some(id) = &interrupted {
-            let record = storage
-                .read(id)?
-                .ok_or_else(|| io::Error::other("release intent has no launch grant"))?;
+        let (disk_admission, overlap) = DiskAdmission::load(storage.root())?;
+        let records = recovery_records(&storage)?;
+        let (legacy, mut interrupted) = interrupted_releases(&storage, &records)?;
+        if let Some(id) = legacy {
+            storage.write_release_intent(&id, records[&id].nonce)?;
+            storage.finish_legacy_release_migration()?;
+            interrupted.insert(id);
+        }
+        for id in &interrupted {
+            let record = &records[id];
             if record.release.is_some()
                 || (record.nonce.is_some() && !matches!(record.phase, Phase::Granted))
             {
-                storage.write(id, &record)?;
-                storage.clear_release_intent();
+                storage.write(id, record)?;
+                storage.clear_release_intent(id);
             }
         }
         let mut scheduler = Self {
             storage,
             admission: Some(admission),
-            holder: None,
+            holders: BTreeMap::new(),
             boot,
             waiting: VecDeque::new(),
             cancellation_pending: HashSet::new(),
             owners: Vec::new(),
             history: History::default(),
+            admission_preview: Sampler::new(host_memory::continuous_mono_us()),
             disk_admission,
+            overlap,
+            overlap_wait: None,
         };
-        let mut held = None;
-        for id in scheduler.storage.ids()? {
-            let mut record = scheduler
-                .storage
-                .read(&id)?
-                .ok_or_else(|| io::Error::other("missing job record"))?;
+        let mut held = Vec::new();
+        for (id, mut record) in records {
             if record.release.is_some() {
                 scheduler.settle_released(id, &mut record)?;
                 continue;
             }
             match record.phase {
                 Phase::Queued => scheduler.finish(id, record, Phase::Abandoned)?,
-                Phase::Granted => {
-                    if held.replace((id, record)).is_some() {
-                        return Err(io::Error::other(
-                            "state contains multiple unresolved launches",
-                        ));
-                    }
-                }
+                Phase::Granted => held.push((id, record)),
                 _ => {
                     if let Some(finished) = record.audit.and_then(|audit| audit.finished_ms) {
                         if matches!(record.phase, Phase::Exited { .. }) {
@@ -137,16 +161,16 @@ impl Scheduler {
                 }
             }
         }
-        if let Some((id, mut record)) = held {
+        for (id, mut record) in held {
             let observation =
                 holder::observe(&scheduler.storage, &id, &record, Control::Status, None);
             if let Observation::Receipt(result) = observation {
                 scheduler.accept_receipt(&id, &mut record, result)?;
-                if interrupted.as_ref() == Some(&id) {
-                    scheduler.storage.clear_release_intent();
+                if interrupted.contains(&id) {
+                    scheduler.storage.clear_release_intent(&id);
                 }
             } else if matches!(observation, Observation::Unavailable(_))
-                && interrupted.as_ref() != Some(&id)
+                && !interrupted.contains(&id)
                 && scheduler
                     .boot
                     .as_ref()
@@ -159,14 +183,14 @@ impl Scheduler {
                     origin: ReleaseOrigin::VerifiedReboot,
                     released_ms,
                 });
-                scheduler.storage.write_release_intent(&id)?;
+                scheduler.storage.write_release_intent(&id, record.nonce)?;
                 scheduler.storage.write(&id, &record)?;
-                scheduler.storage.clear_release_intent();
+                scheduler.storage.clear_release_intent(&id);
                 scheduler.settle_released(id, &mut record)?;
             } else {
-                let mut hold = Holder::new(id);
+                let mut hold = Holder::new();
                 Self::remember_contact(&mut hold, &record, observation)?;
-                scheduler.holder = Some(hold);
+                scheduler.holders.insert(id, hold);
             }
         }
         // Make visible state renames durable before accepting clients.
@@ -177,12 +201,13 @@ impl Scheduler {
     pub fn run(&mut self, inbox: Receiver<Mail>) -> io::Result<()> {
         loop {
             self.advance()?;
-            let mut timeout = self.disk_admission.retry_in();
+            let mut timeout = self
+                .holders
+                .is_empty()
+                .then(|| self.disk_admission.retry_in())
+                .flatten();
             if !self.owners.is_empty()
-                || self
-                    .holder
-                    .as_ref()
-                    .is_some_and(|hold| hold.next_probe.is_some())
+                || self.holders.values().any(|hold| hold.next_probe.is_some())
             {
                 timeout = Some(timeout.map_or(OWNER_POLL, |retry| retry.min(OWNER_POLL)));
             }
@@ -197,12 +222,16 @@ impl Scheduler {
             } else {
                 inbox.recv().map_err(io::Error::other)?
             };
-            let (request, peer_uid, caller, reply) = message;
+            let (request, peer_uid, caller, classified, reply) = message;
             let response = self
-                .handle(request, peer_uid, caller)
+                .handle(request, peer_uid, caller, classified)
                 .unwrap_or_else(|error| Response::error(format!("request failed: {error}")));
             let _ = reply.send(response);
         }
+    }
+
+    pub fn classifier(&self) -> Option<Classifier> {
+        self.overlap.as_ref()?.classifier()
     }
 
     fn handle(
@@ -210,25 +239,26 @@ impl Scheduler {
         request: Request,
         peer_uid: Option<u32>,
         caller: Option<Caller>,
+        classified: Option<Classified>,
     ) -> io::Result<Response> {
         match request {
             Request::Submit {
                 id,
                 invocation,
                 owner,
-            } => self.submit(id, invocation, owner, None),
+            } => self.submit(id, invocation, owner, None, classified),
             Request::Run { id, invocation } => {
                 let caller = caller.expect("ingress verifies the caller before forwarding run");
-                self.submit(id, invocation, None, Some(caller))
+                self.submit(id, invocation, None, Some(caller), classified)
             }
             Request::Active => {
                 let mut jobs = Vec::new();
-                if let Some(hold) = &self.holder {
+                for (id, hold) in &self.holders {
                     let record = self
                         .storage
-                        .read(&hold.id)?
+                        .read(id)?
                         .ok_or_else(|| io::Error::other("missing held grant"))?;
-                    jobs.push((hold.id.clone(), hold.state.status(), record.owner));
+                    jobs.push((id.clone(), hold.state.status(), record.owner));
                 }
                 jobs.extend(
                     self.waiting
@@ -264,10 +294,12 @@ impl Scheduler {
             Request::Retire => self.retire(),
             Request::Observe { id, output } => {
                 check_id(&id)?;
-                if self.holder.as_ref().is_some_and(|hold| {
-                    hold.id == id && matches!(hold.state.status(), Status::OwnerPending)
-                }) {
-                    self.refresh_holder(Control::Status)?;
+                if self
+                    .holders
+                    .get(&id)
+                    .is_some_and(|hold| matches!(hold.state.status(), Status::OwnerPending))
+                {
+                    self.refresh_holder(&id, Control::Status)?;
                 }
                 match self.read_job(&id)? {
                     Some(record) => self.response(&id, &record, output),
@@ -313,7 +345,7 @@ impl Scheduler {
 
     #[cfg(any(target_os = "macos", test))]
     fn retire(&mut self) -> io::Result<Response> {
-        if self.holder.is_some() || !self.waiting.is_empty() || !self.owners.is_empty() {
+        if !self.holders.is_empty() || !self.waiting.is_empty() || !self.owners.is_empty() {
             return Ok(Response::error(
                 "service is not idle; wait for queued work and execution owners to settle",
             ));
@@ -330,9 +362,24 @@ impl Scheduler {
     fn submit(
         &mut self,
         id: String,
+        invocation: Invocation,
+        label: Option<String>,
+        caller: Option<Caller>,
+        classified: Option<Classified>,
+    ) -> io::Result<Response> {
+        self.submit_with(id, invocation, label, caller, classified, || {
+            host_memory::read(host_memory::CAPTURE_LIMIT)
+        })
+    }
+
+    fn submit_with(
+        &mut self,
+        id: String,
         mut invocation: Invocation,
         label: Option<String>,
         caller: Option<Caller>,
+        classified: Option<Classified>,
+        read_sample: impl FnOnce() -> host_memory::Sample,
     ) -> io::Result<Response> {
         check_id(&id)?;
         invocation.validate()?;
@@ -374,12 +421,7 @@ impl Scheduler {
                 "service admission is {mode}; no request was accepted"
             )));
         }
-        if let Some(Holder {
-            id: blocker,
-            offer: Some(_),
-            ..
-        }) = &self.holder
-        {
+        if let Some(blocker) = self.blocking_offer() {
             return Ok(Response::error(format!(
                 "slot blocked by launch-unknown job {blocker}; no request was accepted"
             )));
@@ -391,6 +433,8 @@ impl Scheduler {
                 "queue full; retry with the same ID"
             }));
         }
+        let slot_occupied = !self.holders.is_empty();
+        let (next_sampler, preview) = self.admission_preview.preview(slot_occupied, read_sample());
         let record = Record {
             fingerprint,
             owner: caller
@@ -402,22 +446,27 @@ impl Scheduler {
             release: None,
             release_boot: None,
             nonce: None,
+            paired_grant: None,
             audit: Some(Audit {
-                slot_occupied: self.holder.is_some(),
+                slot_occupied,
                 submitted_ms: now_ms(),
                 granted_ms: None,
                 started_ms: None,
                 finished_ms: None,
+                admission_preview: Some(preview),
+                observed_memory: None,
             }),
         };
         self.storage
             .write(&id, &record)
             .map_err(|error| io::Error::other(format!("could not confirm acceptance: {error}")))?;
+        self.admission_preview = next_sampler;
         self.waiting.push_back(Queued {
             id,
             record,
             invocation,
             caller,
+            classified,
         });
         let job = self
             .waiting
@@ -436,11 +485,11 @@ impl Scheduler {
         let Some(mut record) = self.storage.read(&id)? else {
             return Ok(stale);
         };
-        let matches = |hold: &Holder| hold.id == id && hold.offer.as_deref() == Some(&offer);
-        let matches_hold = self.holder.as_ref().is_some_and(matches);
+        let matches = |hold: &Holder| hold.offer.as_deref() == Some(&offer);
+        let matches_hold = self.holders.get(&id).is_some_and(matches);
         if matches_hold && record.release.is_none() {
-            self.refresh_holder(Control::Status)?;
-            if !self.holder.as_ref().is_some_and(matches) {
+            self.refresh_holder(&id, Control::Status)?;
+            if !self.holders.get(&id).is_some_and(matches) {
                 return Ok(stale);
             }
         }
@@ -456,16 +505,19 @@ impl Scheduler {
                     released_ms,
                 });
                 // An earlier failed intent sync may have left the ID visible.
-                self.storage.write_release_intent(&id)?;
+                self.storage.write_release_intent(&id, record.nonce)?;
                 released_ms
             }
             _ => return Ok(stale),
         };
         if matches_hold {
+            if !self.has_current_intent(&id, &record)? {
+                return Err(crate::invalid("missing release intent for held decision"));
+            }
             // A visible release can still be awaiting durability. Write the same decision again.
             self.storage.write(&id, &record)?;
-            self.storage.clear_release_intent();
-            self.holder = None;
+            self.storage.clear_release_intent(&id);
+            self.holders.remove(&id);
             if record.audit.is_some() && record.nonce.is_none() {
                 self.history.restore(&self.storage, id.clone(), finished);
             }
@@ -483,9 +535,7 @@ impl Scheduler {
 
     fn cancel(&mut self, id: String) -> io::Result<Response> {
         check_id(&id)?;
-        if self.holder.as_ref().is_some_and(|hold| hold.id == id) {
-            self.refresh_holder(Control::Cancel)?;
-        }
+        self.refresh_holder(&id, Control::Cancel)?;
         let Some(mut record) = self.read_job(&id)? else {
             return Ok(Response::error("unknown job ID"));
         };
@@ -526,31 +576,48 @@ impl Scheduler {
 
     fn recent(&self) -> io::Result<Response> {
         let mut jobs = Vec::new();
-        if let Some(hold) = &self.holder {
+        let mut fingerprints = Vec::new();
+        for (id, hold) in &self.holders {
             let record = self
                 .storage
-                .read(&hold.id)?
+                .read(id)?
                 .ok_or_else(|| io::Error::other("missing held grant"))?;
+            fingerprints.push(record.fingerprint);
             jobs.push(RecentJob {
-                id: hold.id.clone(),
+                id: id.clone(),
                 status: RecentStatus::Job(hold.state.status()),
                 audit: record.audit,
+                workload_history: None,
                 slot_released: false,
                 saving_result: hold.state.saving_result(),
             });
         }
-        jobs.extend(self.waiting.iter().map(|job| RecentJob {
-            id: job.id.clone(),
-            status: RecentStatus::Job(Status::Queued),
-            audit: job.record.audit,
-            slot_released: false,
-            saving_result: false,
-        }));
+        for job in &self.waiting {
+            fingerprints.push(job.record.fingerprint.clone());
+            jobs.push(RecentJob {
+                id: job.id.clone(),
+                status: RecentStatus::Job(Status::Queued),
+                audit: job.record.audit,
+                workload_history: None,
+                slot_released: false,
+                saving_result: false,
+            });
+        }
+        let subjects = jobs.len();
+        let mut workloads: HashMap<_, _> = fingerprints
+            .iter()
+            .map(|fingerprint| (fingerprint.as_str(), WorkloadHistory::default()))
+            .collect();
         for id in self.history.newest_first() {
             let record = self
                 .storage
                 .read(id)?
                 .ok_or_else(|| io::Error::other("missing retained job"))?;
+            if let Some(workload) = workloads.get_mut(record.fingerprint.as_str())
+                && !jobs[..subjects].iter().any(|job| job.id == id)
+            {
+                workload.observe(&record);
+            }
             let status = match record.phase {
                 Phase::Exited {
                     outcome,
@@ -571,9 +638,13 @@ impl Scheduler {
                 id: id.to_owned(),
                 status,
                 audit: record.audit,
+                workload_history: None,
                 slot_released: record.release.is_some(),
                 saving_result: false,
             });
+        }
+        for (job, fingerprint) in jobs[..subjects].iter_mut().zip(&fingerprints) {
+            job.workload_history = Some(workloads[fingerprint.as_str()]);
         }
         Ok(Response {
             reply: Reply::Recent(jobs),
@@ -584,14 +655,13 @@ impl Scheduler {
     fn response(&self, id: &str, record: &Record, fetch: bool) -> io::Result<Response> {
         let mut output = None;
         let cancellation_pending = self.cancellation_pending.contains(id);
-        let holder = self.holder.as_ref().filter(|hold| hold.id == id);
-        let recovery = match &self.holder {
-            Some(Holder {
-                id: held,
-                offer: Some(offer),
-                ..
-            }) if held == id => Some(Recovery::Offer(offer.clone())),
-            _ => record.release.clone().map(Recovery::Released),
+        let holder = self.holders.get(id);
+        let recovery = match holder.and_then(|hold| hold.offer.as_ref()) {
+            Some(offer) => Some(Recovery::Offer(offer.clone())),
+            _ => record
+                .release
+                .clone()
+                .map(|release| Recovery::Released(Box::new(release))),
         };
         let status = match record.phase {
             _ if cancellation_pending => Status::CancellationPending,
@@ -654,6 +724,11 @@ impl Scheduler {
                 } else {
                     record.audit
                 },
+                overlap_wait: if matches!(status, Status::Queued) {
+                    self.overlap_wait_for(id)
+                } else {
+                    None
+                },
                 admission_wait: if matches!(status, Status::Queued) {
                     self.disk_admission.wait_for(id).cloned().map(Box::new)
                 } else {
@@ -665,27 +740,55 @@ impl Scheduler {
     }
 
     fn advance(&mut self) -> io::Result<()> {
+        self.advance_with(Instant::now(), host_memory::read_resources)
+    }
+
+    fn advance_with(
+        &mut self,
+        now: Instant,
+        read_host: impl Fn() -> host_memory::Resources,
+    ) -> io::Result<()> {
         self.owners.retain_mut(|child| match child.try_wait() {
             Ok(None) => true,
             Err(error) => error.kind() == io::ErrorKind::Interrupted,
             Ok(Some(_)) => false,
         });
-        if self
-            .holder
-            .as_ref()
-            .and_then(|hold| hold.next_probe)
-            .is_some_and(|when| when <= Instant::now())
-        {
-            self.refresh_holder(Control::Status)?;
+        let due: Vec<_> = self
+            .holders
+            .iter()
+            .filter(|(_, hold)| hold.next_probe.is_some_and(|when| when <= Instant::now()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            self.refresh_holder(&id, Control::Status)?;
         }
-        if self.holder.is_some() {
+        let capacity = if self.overlap.is_some() {
+            2
+        } else {
+            ADMISSION_CAPACITY
+        };
+        if self.holders.len() >= capacity || self.blocking_offer().is_some() {
             self.disk_admission.clear();
+            self.overlap_wait = None;
             return Ok(());
         }
 
         while let Some(head) = self.waiting.front() {
-            let disk_allows = self.disk_admission.allows(&head.id);
-            // Check a keyless caller after the filesystem read and before claiming a permit.
+            let held = self.holders.first_key_value();
+            if self.overlap_wait.as_ref().is_some_and(|(job, owner, _)| {
+                job != &head.id || held.is_none_or(|(id, _)| id != owner)
+            }) {
+                self.overlap_wait = None;
+            }
+            let check = Self::grant_plan(
+                head,
+                held.map(|(_, holder)| holder),
+                self.overlap.as_mut(),
+                &mut self.disk_admission,
+                now,
+                &read_host,
+            );
+            // Check a keyless caller after resource reads and before claiming a permit.
             let withdrawal = match head.caller.as_ref().map(Caller::departed) {
                 None | Some(Ok(false)) => None,
                 Some(Ok(true)) => Some(Phase::OwnerDeparted),
@@ -693,10 +796,35 @@ impl Scheduler {
                     error.raw_os_error().unwrap_or(libc::EIO),
                 )),
             };
-            if !disk_allows && withdrawal.is_none() {
-                return Ok(());
-            }
+            let plan = match (check, withdrawal) {
+                (GrantCheck::Ready(plan), None) => Some(plan),
+                (_, Some(_)) => None,
+                (GrantCheck::Defer(reason, sampled_at_ms), None) => {
+                    let (holder_id, _) = held.expect("an overlap denial requires a holder");
+                    let previously_checked = self
+                        .overlap_wait
+                        .as_ref()
+                        .is_some_and(|(_, _, wait)| wait.reason == reason);
+                    if sampled_at_ms.is_some() || !previously_checked {
+                        self.overlap_wait = Some((
+                            head.id.clone(),
+                            holder_id.clone(),
+                            OverlapWait {
+                                checked_at_ms: sampled_at_ms.unwrap_or_else(now_ms),
+                                reason,
+                            },
+                        ));
+                    }
+                    return Ok(());
+                }
+                (GrantCheck::KeepPrevious, None) => return Ok(()),
+                (GrantCheck::Disk, None) => {
+                    self.overlap_wait = None;
+                    return Ok(());
+                }
+            };
             self.disk_admission.clear();
+            self.overlap_wait = None;
             let Queued {
                 id,
                 mut record,
@@ -707,20 +835,41 @@ impl Scheduler {
                 self.finish(id, record, phase)?;
                 continue;
             }
+            let classified = match plan.expect("an eligible head has a launch plan") {
+                LaunchPlan::Standard => None,
+                LaunchPlan::Reserved(classified) => Some(classified),
+            };
+            if let Some(peer_id) = self.holders.keys().next() {
+                let peer = self
+                    .storage
+                    .read(peer_id)?
+                    .filter(unresolved_grant)
+                    .ok_or_else(|| io::Error::other("missing held grant"))?;
+                record.paired_grant = Some(PairedGrant {
+                    slot: peer.grant_slot().other(),
+                    peer_id: peer_id.clone(),
+                    peer_nonce: peer
+                        .nonce
+                        .ok_or_else(|| io::Error::other("held grant has no nonce"))?,
+                });
+            }
             let permit = self
                 .storage
                 .grant(&id, &mut record, now_ms(), self.boot.as_ref())?;
-            self.holder = Some(Holder::new(id.clone()));
+            let mut holder = Holder::new();
+            holder.estimate = classified.as_ref().map(|candidate| candidate.estimate);
+            self.holders.insert(id.clone(), holder);
+            let executable = classified.map(|candidate| candidate.executable);
             let handoff = std::env::current_exe().and_then(|binary| {
-                attempt_owner::start(&binary, self.storage.root(), permit, invocation)
+                attempt_owner::start(&binary, self.storage.root(), permit, invocation, executable)
             });
             let (child, ready) = match handoff {
                 Ok(handoff) => handoff,
                 Err(error) => {
                     // The outer error precedes transmission of the private grant.
                     let errno = error.raw_os_error().unwrap_or(libc::EIO);
-                    self.finish(id, record, Phase::SpawnFailed(errno))?;
-                    self.holder = None;
+                    self.finish(id.clone(), record, Phase::SpawnFailed(errno))?;
+                    self.holders.remove(&id);
                     continue;
                 }
             };
@@ -728,24 +877,90 @@ impl Scheduler {
             if let Ok(ready) = ready {
                 // Ambiguous delivery stays held until exact owner evidence arrives.
                 let startup = ready.go().ok();
-                self.holder
-                    .as_mut()
+                self.holders
+                    .get_mut(&id)
                     .expect("this grant has a holder")
                     .startup = startup;
             }
             break;
         }
         self.disk_admission.clear();
+        self.overlap_wait = None;
         Ok(())
     }
 
-    fn refresh_holder(&mut self, control: Control) -> io::Result<()> {
-        let Some(hold) = self.holder.as_mut() else {
+    fn grant_plan(
+        head: &Queued,
+        held: Option<&Holder>,
+        overlap: Option<&mut Overlap>,
+        disk: &mut DiskAdmission,
+        now: Instant,
+        read_host: impl FnOnce() -> host_memory::Resources,
+    ) -> GrantCheck {
+        use OverlapWaitReason::*;
+        match (overlap, held) {
+            (Some(overlap), Some(hold)) => {
+                if !matches!(hold.state.status(), Status::Running { .. }) {
+                    disk.clear();
+                    return GrantCheck::Defer(HolderNotRunning, None);
+                }
+                let Some(held) = hold.estimate else {
+                    disk.clear();
+                    return GrantCheck::Defer(IncumbentEstimateUnavailable, None);
+                };
+                let Some(candidate) = &head.classified else {
+                    disk.clear();
+                    return GrantCheck::Defer(CandidateUnclassified, None);
+                };
+                let Some(scratch) = overlap.combined_scratch(held, candidate.estimate) else {
+                    disk.clear();
+                    return GrantCheck::Defer(ReserveBudget, None);
+                };
+                if !overlap.begin_probe(now) {
+                    return GrantCheck::KeepPrevious;
+                }
+                if !disk.allows(&head.id, scratch) {
+                    return GrantCheck::Disk;
+                }
+                let sample = read_host();
+                match overlap.check_host(sample) {
+                    Ok(()) => GrantCheck::Ready(LaunchPlan::Reserved(candidate.clone())),
+                    Err(reason) => GrantCheck::Defer(reason, Some(sample.memory.sampled_unix_ms)),
+                }
+            }
+            (_, _) if disk.allows(&head.id, 0) => {
+                let plan = head
+                    .classified
+                    .clone()
+                    .map_or(LaunchPlan::Standard, LaunchPlan::Reserved);
+                GrantCheck::Ready(plan)
+            }
+            _ => GrantCheck::Disk,
+        }
+    }
+
+    fn overlap_wait_for(&self, id: &str) -> Option<OverlapWait> {
+        let (head, holder, wait) = self.overlap_wait.as_ref()?;
+        (head == id
+            && self.waiting.front().is_some_and(|job| job.id == id)
+            && self.holders.len() == 1
+            && self.holders.contains_key(holder))
+        .then_some(*wait)
+    }
+
+    fn blocking_offer(&self) -> Option<&str> {
+        self.holders
+            .iter()
+            .find_map(|(id, hold)| hold.offer.as_ref().map(|_| id.as_str()))
+    }
+
+    fn refresh_holder(&mut self, id: &str, control: Control) -> io::Result<()> {
+        let Some(hold) = self.holders.get_mut(id) else {
             return Ok(());
         };
         let mut record = self
             .storage
-            .read(&hold.id)?
+            .read(id)?
             .ok_or_else(|| io::Error::other("missing held grant"))?;
         // A failed release write can leave a visible decision. Its original
         // offer stays pinned until that exact decision is made durable.
@@ -753,20 +968,15 @@ impl Scheduler {
             hold.next_probe = None;
             return Ok(());
         }
-        let observation = holder::observe(
-            &self.storage,
-            &hold.id,
-            &record,
-            control,
-            Some(&mut hold.startup),
-        );
+        let observation =
+            holder::observe(&self.storage, id, &record, control, Some(&mut hold.startup));
         if let Observation::Receipt(result) = observation {
-            let id = hold.id.clone();
-            self.accept_receipt(&id, &mut record, result)?;
-            if self.storage.release_intent()?.as_ref() == Some(&id) {
-                self.storage.clear_release_intent();
+            let interrupted = self.has_current_intent(id, &record)?;
+            self.accept_receipt(id, &mut record, result)?;
+            if interrupted {
+                self.storage.clear_release_intent(id);
             }
-            self.holder = None;
+            self.holders.remove(id);
         } else {
             if matches!(
                 observation,
@@ -779,7 +989,7 @@ impl Scheduler {
                 && audit.started_ms.is_none()
             {
                 audit.started_ms = Some(now_ms());
-                self.storage.write(&hold.id, &record)?;
+                self.storage.write(id, &record)?;
             }
             Self::remember_contact(hold, &record, observation)?;
         }
@@ -814,7 +1024,7 @@ impl Scheduler {
         let Some(mut record) = self.storage.read(id)? else {
             return Ok(None);
         };
-        if !self.holder.as_ref().is_some_and(|hold| hold.id == id)
+        if !self.holders.contains_key(id)
             && matches!(
                 self.accept_late_receipt(id, &mut record)?,
                 LateReceipt::Adopted
@@ -823,6 +1033,14 @@ impl Scheduler {
             self.restore_receipt_history(id, &record);
         }
         Ok(Some(record))
+    }
+
+    fn has_current_intent(&self, id: &str, record: &Record) -> io::Result<bool> {
+        let Some(intent) = self.storage.release_intent(id)? else {
+            return Ok(false);
+        };
+        validate_release_grant(Some(record), intent.nonce)?;
+        Ok(true)
     }
 
     fn accept_late_receipt(&self, id: &str, record: &mut Record) -> io::Result<LateReceipt> {
@@ -894,6 +1112,109 @@ impl Scheduler {
     }
 }
 
+fn unresolved_grant(record: &Record) -> bool {
+    matches!(record.phase, Phase::Granted) && record.release.is_none()
+}
+
+fn recorded_grant(record: &Record) -> bool {
+    record.nonce.is_some()
+        && matches!(
+            record.phase,
+            Phase::Granted | Phase::Exited { .. } | Phase::SpawnFailed(_) | Phase::Abandoned
+        )
+}
+
+// Validate the full image before adopting receipts, repairing commits or starting
+// the listener. Authentic pairs can drain even when current admission capacity is one.
+fn recovery_records(storage: &Storage) -> io::Result<BTreeMap<String, Record>> {
+    let mut records = BTreeMap::new();
+    let mut nonces = HashSet::new();
+    for id in storage.ids()? {
+        let record = storage
+            .read(&id)?
+            .ok_or_else(|| io::Error::other("missing job record"))?;
+        if record.nonce.is_some_and(|nonce| !nonces.insert(nonce)) {
+            return Err(crate::invalid("state contains a duplicate launch nonce"));
+        }
+        if records.insert(id, record).is_some() {
+            return Err(crate::invalid("state contains a duplicate job ID"));
+        }
+    }
+
+    let mut first = None;
+    let mut second = None;
+    for (id, record) in &records {
+        if let Some(grant) = &record.paired_grant {
+            let peer = records.get(&grant.peer_id).filter(|peer| {
+                recorded_grant(peer)
+                    && peer.nonce == Some(grant.peer_nonce)
+                    && peer.grant_slot() == grant.slot.other()
+                    && !links_to(peer, id)
+            });
+            if !recorded_grant(record) || peer.is_none() || id == &grant.peer_id {
+                return Err(crate::invalid("invalid paired launch grant"));
+            }
+        }
+        if unresolved_grant(record) {
+            let slot = match record.grant_slot() {
+                GrantSlot::First => &mut first,
+                GrantSlot::Second => &mut second,
+            };
+            if slot.replace((id, record)).is_some() {
+                return Err(io::Error::other(
+                    "state contains multiple unresolved launches in one slot",
+                ));
+            }
+        }
+    }
+    if let (Some((first_id, first)), Some((second_id, second))) = (first, second)
+        && !links_to(first, second_id)
+        && !links_to(second, first_id)
+    {
+        return Err(crate::invalid("unrelated unresolved paired launches"));
+    }
+    Ok(records)
+}
+
+fn links_to(record: &Record, peer_id: &str) -> bool {
+    record
+        .paired_grant
+        .as_ref()
+        .is_some_and(|grant| grant.peer_id == peer_id)
+}
+
+fn interrupted_releases(
+    storage: &Storage,
+    records: &BTreeMap<String, Record>,
+) -> io::Result<(Option<String>, HashSet<String>)> {
+    let mut pending = HashSet::new();
+    for intent in storage.release_intents()? {
+        validate_release_grant(records.get(&intent.id), intent.nonce)?;
+        if !pending.insert(intent.id) {
+            return Err(crate::invalid("state contains duplicate release intents"));
+        }
+    }
+    let legacy = storage.legacy_release_intent()?;
+    if let Some(id) = &legacy {
+        let record = records.get(id);
+        validate_release_grant(record, record.and_then(|value| value.nonce))?;
+    }
+    Ok((legacy, pending))
+}
+
+fn validate_release_grant(record: Option<&Record>, nonce: Option<[u8; 16]>) -> io::Result<()> {
+    let record = record
+        .filter(|record| {
+            matches!(record.phase, Phase::Granted)
+                || (!matches!(record.phase, Phase::Queued) && nonce.is_some())
+        })
+        .ok_or_else(|| crate::invalid("release intent has no launch grant"))?;
+    if record.nonce != nonce {
+        return Err(crate::invalid("release intent does not match grant"));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 pub fn retire_offline(storage: &Storage) -> io::Result<()> {
     storage.admission()?;
@@ -908,21 +1229,33 @@ fn retirement_blocker(
     storage: &Storage,
     boot: Option<&BootEvidence>,
 ) -> io::Result<Option<String>> {
-    for id in storage.ids()? {
-        let record = storage
-            .read(&id)?
-            .ok_or_else(|| io::Error::other("missing job record"))?;
+    let records = recovery_records(storage)?;
+    let (legacy, pending) = interrupted_releases(storage, &records)?;
+    for (id, record) in records {
         if matches!(record.phase, Phase::Queued) {
             return Ok(Some(format!(
                 "service is not idle; queued job {id} needs recovery"
             )));
         }
-        if matches!(record.phase, Phase::Granted)
-            && !boot
-                .zip(record.boot.as_ref())
-                .is_some_and(|(current, original)| current.verifies_reboot(original))
-            && !holder::has_terminal_receipt(storage, &id, &record)?
-        {
+        if !matches!(record.phase, Phase::Granted) {
+            continue;
+        }
+        let original = record.boot.as_ref();
+        let verified = boot
+            .zip(original)
+            .is_some_and(|(current, initial)| current.verifies_reboot(initial));
+        if verified {
+            if !pending.contains(&id) && legacy.as_ref() != Some(&id) {
+                continue;
+            }
+            if record.release.is_some() {
+                // The reboot proves the original owner ended. Confirm the exact
+                // saved decision before retiring with its marker still present.
+                storage.sync_directory()?;
+                continue;
+            }
+        }
+        if !holder::has_terminal_receipt(storage, &id, &record)? {
             return Ok(Some(format!(
                 "service is not idle; job {id} has an unresolved execution owner"
             )));
@@ -944,9 +1277,68 @@ fn mark_finished(record: &mut Record, phase: Phase) -> u64 {
 }
 
 #[cfg(test)]
+mod admission_preview_tests;
+
+#[cfg(test)]
+mod overlap_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn replay_keeps_both_slots_when_the_second_slot_outlives_its_peer() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let storage = Storage::lock(root.path()).unwrap();
+        let (a, b, c) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
+        let record = |nonce, phase, paired_grant| Record {
+            fingerprint: "fixture".into(),
+            owner: None,
+            phase,
+            audit: None,
+            boot: None,
+            release: None,
+            release_boot: None,
+            nonce: Some(nonce),
+            paired_grant,
+        };
+        let terminal = Phase::Exited {
+            outcome: crate::protocol::Outcome::Exit(0),
+            truncated: false,
+            incomplete: false,
+            cancel_requested: None,
+        };
+        storage.write(&a, &record([1; 16], terminal, None)).unwrap();
+        let first_pair = PairedGrant {
+            slot: GrantSlot::Second,
+            peer_id: a,
+            peer_nonce: [1; 16],
+        };
+        storage
+            .write(&b, &record([2; 16], Phase::Granted, Some(first_pair)))
+            .unwrap();
+
+        let next_pair = PairedGrant {
+            slot: GrantSlot::First,
+            peer_id: b.clone(),
+            peer_nonce: [2; 16],
+        };
+        storage
+            .write(&c, &record([3; 16], Phase::Granted, Some(next_pair)))
+            .unwrap();
+
+        let snapshot = |id| fs::read(root.path().join(format!("{id}.json"))).unwrap();
+        let original = (snapshot(&b), snapshot(&c));
+        assert!(
+            retirement_blocker(&storage, None).unwrap().is_some(),
+            "a linked grant still needs proof of settlement"
+        );
+        let scheduler = Scheduler::replay(storage, None).unwrap();
+        assert_eq!(scheduler.holders.keys().collect::<Vec<_>>(), [&b, &c]);
+        assert_eq!((snapshot(&b), snapshot(&c)), original);
+    }
 
     #[test]
     fn unresolved_legacy_grant_blocks_online_and_offline_retirement() {
@@ -967,6 +1359,7 @@ mod tests {
                     release: None,
                     release_boot: None,
                     nonce: None,
+                    paired_grant: None,
                 },
             )
             .unwrap();
@@ -978,10 +1371,7 @@ mod tests {
                 .contains(&id)
         );
         let mut scheduler = Scheduler::replay(storage, None).unwrap();
-        assert_eq!(
-            scheduler.holder.as_ref().map(|hold| hold.id.as_str()),
-            Some(id.as_str())
-        );
+        assert!(scheduler.holders.contains_key(&id));
         assert!(matches!(scheduler.retire().unwrap().reply, Reply::Error(_)));
         assert!(scheduler.storage.admission().unwrap() == Admission::Paused);
     }
@@ -1007,6 +1397,7 @@ mod tests {
             }),
             release_boot: Some(rebooted.clone()),
             nonce: Some([1; 16]),
+            paired_grant: None,
         };
         storage.write(&id, &record).unwrap();
         let attempt = root.path().join(&id);
@@ -1030,6 +1421,62 @@ mod tests {
             assert_eq!(error.kind(), receipt_error, "{case}");
         }
 
+        storage.write_release_intent(&id, record.nonce).unwrap();
+        record.release_boot = None;
+        for origin in [
+            ReleaseOrigin::VerifiedReboot,
+            ReleaseOrigin::Operator {
+                offer: "b".repeat(32),
+                peer_uid: 0,
+            },
+        ] {
+            record.release = Some(Release {
+                origin,
+                released_ms: 2,
+            });
+            storage.write(&id, &record).unwrap();
+            let record_path = root.path().join(format!("{id}.json"));
+            let saved = fs::read(&record_path).unwrap();
+            assert!(
+                retirement_blocker(&storage, Some(&rebooted))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(fs::read(&record_path).unwrap(), saved);
+            assert!(storage.release_intent(&id).unwrap().is_some());
+            for observed in [Some(&original), Some(&foreign), None] {
+                assert_eq!(
+                    retirement_blocker(&storage, observed).unwrap_err().kind(),
+                    receipt_error
+                );
+            }
+        }
+
+        let receipt = attempt.join("receipt");
+        fs::remove_file(&receipt).unwrap();
+        record.release = None;
+        storage.write(&id, &record).unwrap();
+        assert!(
+            retirement_blocker(&storage, Some(&rebooted))
+                .unwrap()
+                .is_some_and(|message| message.contains("unresolved execution owner"))
+        );
+        let identity = attempt_owner::Identity {
+            id: id.clone(),
+            nonce: record.nonce.unwrap(),
+        };
+        fs::write(
+            &receipt,
+            serde_json::to_vec(&(identity, attempt_owner::AttemptResult::NotLaunched)).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            retirement_blocker(&storage, Some(&original))
+                .unwrap()
+                .is_none()
+        );
+        storage.clear_release_intent(&id);
+
         record.boot = None;
         record.nonce = None;
         record.release_boot = None;
@@ -1041,10 +1488,18 @@ mod tests {
             released_ms: 2,
         });
         storage.write(&id, &record).unwrap();
+        fs::write(root.path().join("release-intent"), &id).unwrap();
         assert!(
             retirement_blocker(&storage, Some(&rebooted))
                 .unwrap()
                 .is_some_and(|message| message.contains("unresolved execution owner"))
+        );
+        record.boot = Some(original);
+        storage.write(&id, &record).unwrap();
+        assert!(
+            retirement_blocker(&storage, Some(&rebooted))
+                .unwrap()
+                .is_none()
         );
     }
 
@@ -1053,13 +1508,14 @@ mod tests {
         let original = BootEvidence::new(&[7; 32], b"host", b"first boot");
         let new_boot = BootEvidence::new(&[7; 32], b"host", b"second boot");
         let wrong_host = BootEvidence::new(&[7; 32], b"other host", b"second boot");
-        for (saved, observed, interrupted, verified) in [
-            (Some(&original), Some(&original), false, false),
-            (Some(&original), Some(&wrong_host), false, false),
-            (Some(&original), None, false, false),
-            (None, Some(&new_boot), false, false),
-            (Some(&original), Some(&new_boot), false, true),
-            (Some(&original), Some(&new_boot), true, false),
+        for (saved, observed, interrupted, verified, stale_cleanup) in [
+            (Some(&original), Some(&original), false, false, false),
+            (Some(&original), Some(&wrong_host), false, false, false),
+            (Some(&original), None, false, false, false),
+            (None, Some(&new_boot), false, false, false),
+            (Some(&original), Some(&new_boot), false, true, false),
+            (Some(&original), Some(&new_boot), true, false, false),
+            (Some(&original), Some(&new_boot), false, true, true),
         ] {
             let root = tempfile::tempdir().unwrap();
             fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -1081,20 +1537,23 @@ mod tests {
                     granted_ms: None,
                     started_ms: None,
                     finished_ms: None,
+                    admission_preview: None,
+                    observed_memory: None,
                 }),
                 boot: None,
                 release: None,
                 release_boot: None,
                 nonce: None,
+                paired_grant: None,
             };
             let _unconsumed = storage.grant(&a, &mut record, 2, saved).unwrap();
             if interrupted {
-                storage.write_release_intent(&a).unwrap();
+                storage.write_release_intent(&a, record.nonce).unwrap();
             }
             let before = fs::read(root.path().join(format!("{a}.json"))).unwrap();
             let mut scheduler = Scheduler::replay(storage, observed.cloned()).unwrap();
             let retry = scheduler
-                .submit(a.clone(), invocation(), None, None)
+                .submit(a.clone(), invocation(), None, None, None)
                 .unwrap();
             let Reply::Job {
                 status: Status::LaunchUnknown | Status::CannotVerify,
@@ -1111,8 +1570,20 @@ mod tests {
             // unknown. A stale or interrupted observation still blocks removal.
             let record_path = root.path().join(format!("{a}.json"));
             let before_retire = fs::read(&record_path).unwrap();
+            if stale_cleanup {
+                // Recreate the exact marker left by a failed best-effort unlink.
+                scheduler
+                    .storage
+                    .write_release_intent(&a, durable.nonce)
+                    .unwrap();
+            }
             scheduler
-                .handle(Request::Admission(Some(Admission::Paused)), None, None)
+                .handle(
+                    Request::Admission(Some(Admission::Paused)),
+                    None,
+                    None,
+                    None,
+                )
                 .unwrap();
             let retired = scheduler.retire().unwrap();
             if verified {
@@ -1122,7 +1593,7 @@ mod tests {
                 ));
                 assert!(matches!(
                     scheduler
-                        .handle(Request::Admission(Some(Admission::Open)), None, None)
+                        .handle(Request::Admission(Some(Admission::Open)), None, None, None)
                         .unwrap()
                         .reply,
                     Reply::Error(_)
@@ -1131,7 +1602,7 @@ mod tests {
                 // only after bootout. Exercise the resulting ordinary resume.
                 scheduler.change_admission(Some(Admission::Paused)).unwrap();
                 let resumed = scheduler
-                    .handle(Request::Admission(Some(Admission::Open)), None, None)
+                    .handle(Request::Admission(Some(Admission::Open)), None, None, None)
                     .unwrap();
                 assert!(matches!(
                     resumed.reply,
@@ -1140,11 +1611,14 @@ mod tests {
             } else {
                 assert!(matches!(retired.reply, Reply::Error(_)));
                 scheduler
-                    .handle(Request::Admission(Some(Admission::Open)), None, None)
+                    .handle(Request::Admission(Some(Admission::Open)), None, None, None)
                     .unwrap();
             }
             assert_eq!(fs::read(record_path).unwrap(), before_retire);
-            let next = scheduler.submit(b, invocation(), None, None).unwrap();
+            if stale_cleanup {
+                assert!(scheduler.storage.release_intent(&a).unwrap().is_some());
+            }
+            let next = scheduler.submit(b, invocation(), None, None, None).unwrap();
             if verified {
                 assert!(matches!(recovery, Some(Recovery::Released(_))));
                 assert!(

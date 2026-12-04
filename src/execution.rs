@@ -12,13 +12,13 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use crate::protocol::{Capture, Invocation, Outcome, Status, TermAttempt};
+use crate::protocol::{Capture, Invocation, Status, TermAttempt};
 
 #[path = "execution/attempt_owner.rs"]
 pub mod attempt_owner;
 #[path = "execution/owned_group.rs"]
 mod owned_group;
-use owned_group::OwnedGroup;
+use owned_group::{OwnedGroup, ReapedLeader};
 
 const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
 
@@ -50,11 +50,19 @@ pub fn require_waitable_children() -> io::Result<()> {
 }
 
 impl Running {
-    fn launch(invocation: Invocation, [out, err]: [File; 2]) -> Result<Self, SpawnError> {
+    fn launch(
+        invocation: Invocation,
+        executable: Option<&Path>,
+        [out, err]: [File; 2],
+    ) -> Result<Self, SpawnError> {
         let mut args = invocation.argv.into_iter().map(OsString::from_vec);
         let program = args.next().expect("validation requires a program");
         let cwd = Path::new(OsStr::from_bytes(&invocation.cwd));
-        let mut command = if program.as_bytes().contains(&b'/') {
+        let mut command = if let Some(executable) = executable {
+            let mut command = Command::new(executable);
+            command.arg0(program);
+            command
+        } else if program.as_bytes().contains(&b'/') {
             let mut command = Command::new(cwd.join(&program));
             command.arg0(program);
             command
@@ -97,7 +105,7 @@ impl Running {
         self.group.cancel();
     }
 
-    pub fn finished(&mut self) -> Option<(Outcome, [StreamCapture; 2], Option<TermAttempt>)> {
+    fn finished(&mut self) -> Option<(ReapedLeader, [StreamCapture; 2], Option<TermAttempt>)> {
         if matches!(&self.captures, Captures::Draining(workers) if workers.iter().all(JoinHandle::is_finished))
         {
             let Captures::Draining(workers) =

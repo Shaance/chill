@@ -3,6 +3,10 @@ use std::time::Duration;
 
 use crate::execution::now_ms;
 
+pub mod paging;
+
+pub const CAPTURE_LIMIT: Duration = Duration::from_secs(4);
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
@@ -24,6 +28,15 @@ pub struct Sample {
     pub clock: Result<ClockStamp, CaptureError>,
     pub sampled_unix_ms: u64,
     pub swap: Option<SwapCounters>,
+}
+
+#[derive(Clone, Copy)]
+pub struct CpuTicks(pub [u32; 4]); // idle, user, system, nice
+
+#[derive(Clone, Copy)]
+pub struct Resources {
+    pub memory: Sample,
+    pub cpu: Option<CpuTicks>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,6 +64,10 @@ impl Timebase {
     fn nanos(self, ticks: u64) -> u128 {
         u128::from(ticks) * u128::from(self.numer) / u128::from(self.denom)
     }
+
+    fn micros(self, ticks: u64) -> Option<u64> {
+        u64::try_from(self.nanos(ticks) / 1_000).ok()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,7 +90,7 @@ impl ClockStamp {
     }
 
     pub fn mono_us(self) -> Option<u64> {
-        u64::try_from(self.timebase.nanos(self.continuous_after) / 1_000).ok()
+        self.timebase.micros(self.continuous_after)
     }
 
     pub fn elapsed_ns_since(self, earlier: Self) -> Result<u128, CaptureError> {
@@ -185,7 +202,28 @@ fn clock_stamp(
 
 #[cfg(target_os = "macos")]
 #[allow(deprecated)] // The locked libc binds the Mach tick SDK APIs.
+pub fn continuous_mono_us() -> Option<u64> {
+    // SAFETY: mach_continuous_time takes no arguments.
+    let ticks = unsafe { mach_continuous_time() };
+    mach_timebase().ok()?.micros(ticks)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn continuous_mono_us() -> Option<u64> {
+    None
+}
+
 pub fn read(limit: Duration) -> Sample {
+    capture(limit, false).memory
+}
+
+pub fn read_resources() -> Resources {
+    capture(Duration::from_millis(100), true)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // The locked libc binds the Mach tick SDK APIs.
+fn capture(limit: Duration, with_cpu: bool) -> Resources {
     let timebase = mach_timebase();
     // SAFETY: These clock functions take no arguments and return raw Mach ticks.
     let stamp = |timebase| {
@@ -197,27 +235,34 @@ pub fn read(limit: Duration) -> Sample {
     };
     let start = timebase.map(stamp);
     let (level, swap) = read_host();
+    let cpu = if with_cpu { read_cpu() } else { None };
     let sampled_unix_ms = now_ms();
     let end = timebase.map(stamp);
-    Sample {
-        level,
-        clock: validate_capture(start, end, limit),
-        sampled_unix_ms,
-        swap,
+    Resources {
+        memory: Sample {
+            level,
+            clock: validate_capture(start, end, limit),
+            sampled_unix_ms,
+            swap,
+        },
+        cpu,
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn read(limit: Duration) -> Sample {
-    Sample {
-        level: None,
-        clock: validate_capture(
-            Err(CaptureError::MissingClock),
-            Err(CaptureError::MissingClock),
-            limit,
-        ),
-        sampled_unix_ms: now_ms(),
-        swap: None,
+fn capture(limit: Duration, _: bool) -> Resources {
+    Resources {
+        memory: Sample {
+            level: None,
+            clock: validate_capture(
+                Err(CaptureError::MissingClock),
+                Err(CaptureError::MissingClock),
+                limit,
+            ),
+            sampled_unix_ms: now_ms(),
+            swap: None,
+        },
+        cpu: None,
     }
 }
 
@@ -315,6 +360,40 @@ fn read_swap() -> Option<SwapCounters> {
         in_pages: stats.swapins,
         out_pages: stats.swapouts,
     })
+}
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // The locked libc binds the host statistics and port APIs.
+fn read_cpu() -> Option<CpuTicks> {
+    // SAFETY: the Mach output structure consists of integer counters.
+    let mut stats: libc::host_cpu_load_info_data_t = unsafe { std::mem::zeroed() };
+    let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
+    // SAFETY: pass a writable integer-count buffer and release only our host right.
+    let (read, released) = unsafe {
+        let host = libc::mach_host_self();
+        if host == 0 {
+            return None;
+        }
+        let status = libc::host_statistics(
+            host,
+            libc::HOST_CPU_LOAD_INFO,
+            (&mut stats as *mut libc::host_cpu_load_info_data_t).cast(),
+            &mut count,
+        );
+        (status, mach_port_deallocate(libc::mach_task_self(), host))
+    };
+    if read != libc::KERN_SUCCESS
+        || released != libc::KERN_SUCCESS
+        || count != libc::HOST_CPU_LOAD_INFO_COUNT
+    {
+        return None;
+    }
+    Some(CpuTicks([
+        stats.cpu_ticks[libc::CPU_STATE_IDLE as usize],
+        stats.cpu_ticks[libc::CPU_STATE_USER as usize],
+        stats.cpu_ticks[libc::CPU_STATE_SYSTEM as usize],
+        stats.cpu_ticks[libc::CPU_STATE_NICE as usize],
+    ]))
 }
 
 #[cfg(test)]
