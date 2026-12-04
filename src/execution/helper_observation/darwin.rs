@@ -1,96 +1,124 @@
 use std::{
     io,
     mem::{MaybeUninit, size_of, size_of_val},
+    sync::mpsc::{Receiver, SyncSender, sync_channel},
+    thread,
     time::{Duration, Instant},
 };
 
 use super::{BirthIdentity, MAX_HELPERS, ObservedHelpers};
-use crate::{execution::Running, recovery::BootEvidence};
+use crate::recovery::BootEvidence;
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
 pub struct Sampler {
+    requests: SyncSender<libc::pid_t>,
+    completed: Receiver<Sample>,
     next_sample: Instant,
-    sampled_group: bool,
-    recorded: ObservedHelpers,
+    boot: BootEvidence,
+    recorded: Option<Sample>,
 }
 
 impl Sampler {
-    pub fn new(boot: BootEvidence) -> Self {
-        Self {
-            next_sample: Instant::now(),
-            sampled_group: false,
-            recorded: ObservedHelpers {
-                boot,
-                truncated: false,
-                ids: Vec::new(),
-            },
-        }
-    }
-
-    pub fn sample(&mut self, running: &mut Running, mut service_pending: impl FnMut(&mut Running)) {
-        let now = Instant::now();
-        if now < self.next_sample {
-            return;
-        }
-        self.next_sample = now + SAMPLE_INTERVAL;
-
-        // Check pending control between optional kernel queries. The caller
-        // still owns the child and cannot reap the pinned leader in this loop.
-        service_pending(running);
-        let Some(pgid) = running.observation_group() else {
-            return;
-        };
-        service_pending(running);
-        let mut members = [0; MAX_HELPERS];
-        // SAFETY: members is a writable pid_t buffer of the stated size.
-        let count = unsafe {
-            libc::proc_listpgrppids(
-                pgid,
-                members.as_mut_ptr().cast(),
-                size_of_val(&members) as libc::c_int,
-            )
-        };
-        if count <= 0 {
-            return;
-        }
-        self.record_members(
-            pgid,
-            &members[..(count as usize).min(members.len())],
-            || service_pending(running),
+    pub fn new(boot: BootEvidence) -> Option<Self> {
+        let (requests, work) = sync_channel(0);
+        let (results, completed) = sync_channel(1);
+        // Each attempt has one detached worker, with no queue of scans. Only
+        // the worker can wait for a request or for room to deliver a result.
+        drop(
+            thread::Builder::new()
+                .spawn(move || {
+                    let mut recorded = Sample::default();
+                    while let Ok(pgid) = work.recv() {
+                        if let Some(sample) = sample_group(pgid) {
+                            recorded.merge(sample);
+                            if results.send(recorded.clone()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                })
+                .ok()?,
         );
+        Some(Self {
+            requests,
+            completed,
+            next_sample: Instant::now(),
+            boot,
+            recorded: None,
+        })
     }
 
-    fn record_members(
-        &mut self,
-        pgid: libc::pid_t,
-        members: &[libc::pid_t],
-        mut service_pending: impl FnMut(),
-    ) {
-        self.sampled_group = true;
-        // A full buffer is indistinguishable from an incomplete enumeration.
-        self.recorded.truncated |= members.len() == MAX_HELPERS;
-        for &pid in members.iter().filter(|&&pid| pid != pgid) {
-            service_pending();
-            let Ok(member) = bsd_info(pid) else {
-                continue;
-            };
-            // The PGID is pinned. Birth times identify members when rechecked
-            // later, but wall-clock adjustments can change their ordering.
-            if member.group != pgid as u32 || self.recorded.ids.contains(&member.identity) {
-                continue;
-            }
-            if self.recorded.ids.len() == MAX_HELPERS {
-                self.recorded.truncated = true;
-                break;
-            }
-            self.recorded.ids.push(member.identity);
+    // The owner calls this only while the same child still pins the PGID.
+    // A scan can outlast that pin, so finish never drains the result channel.
+    pub fn poll(&mut self, pgid: libc::pid_t) {
+        if let Ok(sample) = self.completed.try_recv() {
+            self.recorded = Some(sample);
+        }
+        let now = Instant::now();
+        if now >= self.next_sample && self.requests.try_send(pgid).is_ok() {
+            self.next_sample = now + SAMPLE_INTERVAL;
         }
     }
 
     pub fn finish(self) -> Option<ObservedHelpers> {
-        self.sampled_group.then_some(self.recorded)
+        let sample = self.recorded?;
+        Some(ObservedHelpers {
+            boot: self.boot,
+            truncated: sample.truncated,
+            ids: sample.ids,
+        })
     }
+}
+
+#[derive(Clone, Default)]
+struct Sample {
+    truncated: bool,
+    ids: Vec<BirthIdentity>,
+}
+
+impl Sample {
+    fn merge(&mut self, sample: Self) {
+        self.truncated |= sample.truncated;
+        for identity in sample.ids {
+            if self.ids.contains(&identity) {
+                continue;
+            }
+            if self.ids.len() == MAX_HELPERS {
+                self.truncated = true;
+                break;
+            }
+            self.ids.push(identity);
+        }
+    }
+}
+
+fn sample_group(pgid: libc::pid_t) -> Option<Sample> {
+    let mut members = [0; MAX_HELPERS];
+    // SAFETY: members is a writable pid_t buffer of the stated size.
+    let count = unsafe {
+        libc::proc_listpgrppids(
+            pgid,
+            members.as_mut_ptr().cast(),
+            size_of_val(&members) as libc::c_int,
+        )
+    };
+    if count <= 0 {
+        return None;
+    }
+    let members = &members[..(count as usize).min(members.len())];
+    let ids = members
+        .iter()
+        .filter(|&&pid| pid != pgid)
+        .filter_map(|&pid| bsd_info(pid).ok())
+        .filter(|member| member.group == pgid as u32)
+        .map(|member| member.identity)
+        .collect();
+    Some(Sample {
+        // A full buffer is indistinguishable from an incomplete enumeration.
+        truncated: members.len() == MAX_HELPERS,
+        ids,
+    })
 }
 
 struct BsdInfo {
@@ -205,13 +233,29 @@ mod tests {
 
     #[test]
     fn no_group_sample_is_distinct_from_a_sample_with_only_the_leader() {
-        let boot = BootEvidence::new(&[7; 32], b"fixture host", b"fixture boot");
-        assert!(Sampler::new(boot.clone()).finish().is_none());
+        let sampler = || {
+            let (requests, _) = sync_channel(0);
+            let (results, completed) = sync_channel(1);
+            (
+                Sampler {
+                    requests,
+                    completed,
+                    next_sample: Instant::now(),
+                    boot: BootEvidence::new(&[7; 32], b"fixture host", b"fixture boot"),
+                    recorded: None,
+                },
+                results,
+            )
+        };
+        let (uncollected, late) = sampler();
+        let (mut collected, ready) = sampler();
+        for sender in [late, ready] {
+            assert!(sender.try_send(Sample::default()).is_ok());
+        }
+        assert!(uncollected.finish().is_none());
 
-        let mut sampled = Sampler::new(boot);
-        let pgid = 23;
-        sampled.record_members(pgid, &[pgid], || {});
-        let observed = sampled.finish().expect("singleton group was observed");
+        collected.poll(23);
+        let observed = collected.finish().expect("singleton group was observed");
         assert!(observed.ids.is_empty());
         assert!(!observed.truncated);
     }

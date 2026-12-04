@@ -45,10 +45,9 @@ impl OwnedGroup {
 
     #[cfg(target_os = "macos")]
     pub(super) fn observation_group(&self) -> Option<libc::pid_t> {
-        match &self.leader {
-            Leader::Owned(child) if observe_exit(child).is_ok() => Some(self.pgid),
-            _ => None,
-        }
+        // This owner is the sole reaper. While it still owns the unreaped
+        // child, the kernel cannot reuse the leader PID or private PGID.
+        matches!(&self.leader, Leader::Owned(_)).then_some(self.pgid)
     }
 
     pub(super) fn status(&self) -> Status {

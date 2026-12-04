@@ -267,7 +267,7 @@ pub fn run() -> io::Result<()> {
         return Err(invalid("attempt owner requires a durable grant"));
     };
     #[cfg(target_os = "macos")]
-    let mut helpers = _grant.boot.map(Sampler::new);
+    let mut observed_helpers = None;
 
     let directory = identity.directory(root);
     // Never reuse this directory. Even a second channel for the same durable
@@ -311,25 +311,38 @@ pub fn run() -> io::Result<()> {
             });
             drop(handoff);
             match spawned {
-                Ok((mut running, started_ms)) => loop {
-                    if let Some((reaped, captures, cancel_requested)) = running.finished() {
-                        break AttemptResult::Exited {
-                            outcome: reaped.outcome,
-                            observed_memory: reaped.observed_memory,
-                            captures,
-                            started_ms,
-                            finished_ms: super::now_ms(),
-                            cancel_requested,
-                        };
-                    }
+                Ok((mut running, started_ms)) => {
                     #[cfg(target_os = "macos")]
-                    if let Some(sampler) = &mut helpers {
-                        sampler.sample(&mut running, |running| {
-                            accept_control(&listener, &identity, ControlState::Running(running));
-                        });
+                    let mut helpers = _grant.boot.and_then(Sampler::new);
+                    let result = run_until_finished(
+                        &mut running,
+                        |running| {
+                            let (reaped, captures, cancel_requested) = running.finished()?;
+                            Some(AttemptResult::Exited {
+                                outcome: reaped.outcome,
+                                observed_memory: reaped.observed_memory,
+                                captures,
+                                started_ms,
+                                finished_ms: super::now_ms(),
+                                cancel_requested,
+                            })
+                        },
+                        |running| {
+                            #[cfg(target_os = "macos")]
+                            if let Some(sampler) = &mut helpers
+                                && let Some(pgid) = running.observation_group()
+                            {
+                                sampler.poll(pgid);
+                            }
+                            serve_control(&listener, &identity, ControlState::Running(running));
+                        },
+                    );
+                    #[cfg(target_os = "macos")]
+                    {
+                        observed_helpers = helpers.and_then(Sampler::finish);
                     }
-                    serve_control(&listener, &identity, ControlState::Running(&mut running));
-                },
+                    result
+                }
                 Err(SpawnError::Rejected(error)) => {
                     AttemptResult::SpawnFailed(error.raw_os_error().unwrap_or(libc::EIO))
                 }
@@ -358,7 +371,7 @@ pub fn run() -> io::Result<()> {
     drop(socket);
 
     #[cfg(target_os = "macos")]
-    if let Some(observed) = helpers.and_then(Sampler::finish)
+    if let Some(observed) = observed_helpers
         && let Ok(descriptor) = sidecar::reserve(&root_fd, &identity)
     {
         // Expiry commits before unlinking. If its unlink preceded reserve,
@@ -477,6 +490,36 @@ enum ControlState<'a> {
     Finishing,
 }
 
+impl ControlState<'_> {
+    fn reply(self, control: Control) -> ControlReply {
+        match self {
+            // Cancel has no signal target yet. Return the current status and let
+            // callers retry once the owner has the child.
+            Self::Launching => ControlReply::Status(Status::OwnerPending),
+            Self::Running(running) => {
+                if matches!(control, Control::Cancel) {
+                    running.cancel();
+                }
+                ControlReply::Status(running.status())
+            }
+            Self::Finishing => ControlReply::Finishing,
+        }
+    }
+}
+
+fn run_until_finished<T, R>(
+    running: &mut T,
+    mut finished: impl FnMut(&mut T) -> Option<R>,
+    mut serve: impl FnMut(&mut T),
+) -> R {
+    loop {
+        if let Some(result) = finished(running) {
+            return result;
+        }
+        serve(running);
+    }
+}
+
 fn serve_launch(
     handoff: &mut UnixStream,
     identity: &Identity,
@@ -507,13 +550,9 @@ fn serve_launch(
 }
 
 fn serve_control(listener: &UnixListener, identity: &Identity, state: ControlState<'_>) {
-    if matches!(wait_readable(listener.as_raw_fd(), POLL_INTERVAL), Ok(true)) {
-        accept_control(listener, identity, state);
-    }
-}
-
-fn accept_control(listener: &UnixListener, identity: &Identity, state: ControlState<'_>) {
-    if let Ok((mut stream, _)) = listener.accept() {
+    if matches!(wait_readable(listener.as_raw_fd(), POLL_INTERVAL), Ok(true))
+        && let Ok((mut stream, _)) = listener.accept()
+    {
         let _ = exchange(&mut stream, identity, state);
     }
 }
@@ -550,18 +589,7 @@ fn exchange(
     if target != *identity {
         return Err(invalid("attempt control identity mismatch"));
     }
-    let reply = match state {
-        // Cancel has no signal target yet. Return the current status and let
-        // callers retry once the owner has the child.
-        ControlState::Launching => ControlReply::Status(Status::OwnerPending),
-        ControlState::Running(running) => {
-            if matches!(control, Control::Cancel) {
-                running.cancel();
-            }
-            ControlReply::Status(running.status())
-        }
-        ControlState::Finishing => ControlReply::Finishing,
-    };
+    let reply = state.reply(control);
     send_frame(stream, &(identity, reply))
 }
 
@@ -644,6 +672,45 @@ fn same_user(stream: &UnixStream) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn completion_between_status_and_cancel_leaves_cancel_to_finishing() {
+        enum Event {
+            Pending,
+            Request(Control),
+            Exited(Outcome),
+        }
+
+        let mut events = VecDeque::from([
+            Event::Pending,
+            Event::Request(Control::Status),
+            Event::Exited(Outcome::Exit(23)),
+            Event::Request(Control::Cancel),
+        ]);
+        let outcome = run_until_finished(
+            &mut events,
+            |events| match events.pop_front() {
+                Some(Event::Pending) => None,
+                Some(Event::Exited(outcome)) => Some(outcome),
+                _ => panic!("completion must be checked before serving a request"),
+            },
+            |events| {
+                assert!(matches!(
+                    events.pop_front(),
+                    Some(Event::Request(Control::Status))
+                ));
+            },
+        );
+        assert!(matches!(outcome, Outcome::Exit(23)));
+        let Some(Event::Request(cancel @ Control::Cancel)) = events.pop_front() else {
+            panic!("cancel must still be pending after normal completion");
+        };
+        assert!(matches!(
+            ControlState::Finishing.reply(cancel),
+            ControlReply::Finishing
+        ));
+    }
 
     #[test]
     fn failed_control_service_keeps_the_joined_launch_result() {
