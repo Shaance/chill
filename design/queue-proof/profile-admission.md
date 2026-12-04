@@ -25,6 +25,32 @@ defines the accepted forms. Class availability is a model input. The model
 does not parse argv, identify output volumes or measure concurrent compiler
 work.
 
+## Observe mode and recovery
+
+The [scheduler](../../src/scheduler.rs) evaluates the same profile for a
+contending FIFO head in observe mode, then returns before it can acquire a
+launch permit. `second_slot_advice=eligible` is a counterfactual at capacity
+one. The profile inputs would permit a second grant if grant mode were in
+effect. The model's enforced `OverlapEligible` additionally requires
+`OpenProfileSlot`, which means capacity two and one existing reservation.
+
+Restarting with observe mode can recover an unresolved pair.
+`RestartAtC1` preserves those reservations and resets the profile readings.
+`RecoveryWaitsForDrain` forbids any new grant while either reservation
+remains. After both settle, the base empty-slot rule permits a fresh FIFO
+head under the usual serial checks. The recovery timeline witnesses the
+pair and the remaining reservation. The base grant action covers the first
+grant after the reservations drain.
+
+The [native overlap fixture](../code-proof/overlap_cli.py) checks an eligible
+observe result and denial cases through the CLI. Its fitting case requires
+the contender to stay queued without a grant nonce, then run once after the
+incumbent settles. The [paired-release drill](../code-proof/pair_release_faults.py)
+separately checks runtime recovery and rejects incorrect recorded grant
+links. The model's third-grant mutant tests an illegal grant against a
+recovered pair. The model does not verify advice rendering, receipt bytes,
+or host measurements.
+
 ## Witnesses and falsifiers
 
 The first-seen witness starts empty. It takes the base grant and spawn for
