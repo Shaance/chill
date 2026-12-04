@@ -826,21 +826,17 @@ impl Scheduler {
         } else {
             record.audit
         };
-        if matches!(status, Status::Queued)
-            && let Some(audit) = audit.as_mut()
-        {
-            audit.second_slot_advice = self
-                .waiting
-                .front()
-                .filter(|head| {
-                    head.id == id
-                        && self.holders.len() == 1
-                        && head
-                            .advice_holder
-                            .as_ref()
-                            .is_some_and(|peer| self.holders.contains_key(peer))
-                        && self.blocking_offer().is_none()
-                })
+        let queued = matches!(status, Status::Queued);
+        let live_head = self
+            .waiting
+            .front()
+            .filter(|head| queued && head.id == id && self.holders.len() == 1);
+        let live_pair = |holder: &str| live_head.filter(|_| self.holders.contains_key(holder));
+        if queued && let Some(audit) = audit.as_mut() {
+            audit.second_slot_advice = live_head
+                .and_then(|head| head.advice_holder.as_deref())
+                .and_then(live_pair)
+                .filter(|_| self.blocking_offer().is_none())
                 .and_then(|head| head.record.audit?.second_slot_advice);
         }
         Ok(Response {
@@ -852,12 +848,12 @@ impl Scheduler {
                 lengths,
                 recovery,
                 audit: audit.map(Box::new),
-                overlap_wait: if matches!(status, Status::Queued) {
-                    self.overlap_wait_for(id)
-                } else {
-                    None
-                },
-                admission_wait: if matches!(status, Status::Queued)
+                overlap_wait: self
+                    .overlap_wait
+                    .as_ref()
+                    .filter(|(head, holder, _)| head == id && live_pair(holder).is_some())
+                    .map(|(_, _, wait)| *wait),
+                admission_wait: if queued
                     && (!self.observes_second_slot() || self.holders.is_empty())
                 {
                     self.disk_admission.wait_for(id).cloned().map(Box::new)
@@ -870,14 +866,15 @@ impl Scheduler {
     }
 
     fn advance(&mut self) -> io::Result<()> {
-        self.advance_with(Instant::now(), host_memory::read_resources)
+        self.advance_with(Instant::now, host_memory::read_resources)
     }
 
     fn advance_with(
         &mut self,
-        now: Instant,
+        clock: impl Fn() -> Instant,
         read_host: impl Fn() -> host_memory::Resources,
     ) -> io::Result<()> {
+        let now = clock();
         self.owners
             .retain_mut(|owner| match owner.child.try_wait() {
                 Ok(None) => true,
@@ -887,7 +884,7 @@ impl Scheduler {
         let due: Vec<_> = self
             .holders
             .iter()
-            .filter(|(_, hold)| hold.next_probe.is_some_and(|when| when <= Instant::now()))
+            .filter(|(_, hold)| hold.next_probe.is_some_and(|when| when <= clock()))
             .map(|(id, _)| id.clone())
             .collect();
         for id in due {
@@ -1102,15 +1099,6 @@ impl Scheduler {
             }
             _ => GrantCheck::Disk,
         }
-    }
-
-    fn overlap_wait_for(&self, id: &str) -> Option<OverlapWait> {
-        let (head, holder, wait) = self.overlap_wait.as_ref()?;
-        (head == id
-            && self.waiting.front().is_some_and(|job| job.id == id)
-            && self.holders.len() == 1
-            && self.holders.contains_key(holder))
-        .then_some(*wait)
     }
 
     fn blocking_offer(&self) -> Option<&str> {
