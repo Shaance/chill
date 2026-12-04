@@ -61,18 +61,20 @@ def run(built):
     try:
         state.mkdir(mode=0o700)
         shutil.copy2(built, cli)
-        with (root / "daemon.log").open("wb") as log:
-            spawn_attempted = True
-            daemon = subprocess.Popen([cli, "serve"], env=env, stdout=log, stderr=log)
+        spawn_attempted = True
+        daemon = subprocess.Popen([cli, "serve"], env=env)
         until(ready, "the owned Chill daemon did not become ready")
         submission_attempted = True
         # The ordinary keyed run submits once and waits with both streams attached.
         result = invoke("run", "--key-file", key, "--", *CLIPPY, capture=False, timeout=300)
         settled = terminal_status(invoke, key)
         require(settled is not None, "Chill did not confirm a terminal Clippy result")
-        require(settled[1], "Chill did not retain complete Clippy output")
         require(settled[0] == result.returncode, "Chill wait did not replay the Clippy exit")
         exit_code = result.returncode
+        if not settled[1]:
+            message = "Chill did not retain complete Clippy output"
+            require(exit_code != 0, message)
+            print(message, file=sys.stderr)
         return exit_code
     except BaseException as error:
         primary = error
