@@ -290,6 +290,17 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
             policy["overlap"]["mode"] = "observe"
             (root / "admission-policy").write_text(json.dumps(policy))
             daemon = subprocess.Popen([binary, "serve"], cwd=root, env={"CHILL_STATE_DIR": str(root)})
+
+            def replacement_listens():
+                if daemon.poll() is not None:
+                    raise RuntimeError("replacement scheduler exited before readiness")
+                try:
+                    return command("status", timeout=1).returncode == 0
+                except subprocess.TimeoutExpired:
+                    return False
+
+            # Workload ready files predate the replacement listener.
+            until(replacement_listens, "replacement scheduler did not listen", 8)
             until(lambda: ready(first_job) and ready(second_job), "original pair was not rejoined", 8)
             paired(first_job, second_job)
             assert record(first_job)["nonce"] == first["nonce"]
