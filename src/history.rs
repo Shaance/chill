@@ -49,6 +49,9 @@ impl History {
             if let Some(mut record) = storage.read(&oldest)? {
                 record.audit = None;
                 storage.write(&oldest, &record)?;
+                // A late reservation will now see the expired row. A failed
+                // unlink can be retried from the name during ordinary replay.
+                storage.prune_helper_observation(&oldest, record.nonce);
             }
             Ok(())
         });

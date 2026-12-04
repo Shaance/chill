@@ -16,6 +16,9 @@ use crate::protocol::{Capture, Invocation, Status, TermAttempt};
 
 #[path = "execution/attempt_owner.rs"]
 pub mod attempt_owner;
+#[cfg(any(target_os = "macos", test))]
+#[path = "execution/helper_observation.rs"]
+pub mod helper_observation;
 #[path = "execution/owned_group.rs"]
 mod owned_group;
 use owned_group::{OwnedGroup, ReapedLeader};
@@ -95,6 +98,11 @@ impl Running {
             group: OwnedGroup::new(child),
             captures: Captures::Draining(captures),
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn observation_group(&self) -> Option<libc::pid_t> {
+        self.group.observation_group()
     }
 
     pub fn status(&self) -> Status {

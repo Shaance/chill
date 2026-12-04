@@ -14,6 +14,7 @@ const LEGACY_RELEASE_INTENT: &str = "release-intent";
 const RELEASE_INTENTS: &str = "release-intents";
 const ADMISSION: &str = "admission";
 pub const STAGING_PREFIX: &str = ".record-";
+pub const OBSERVATION_PREFIX: &str = "observation.";
 
 #[derive(Serialize, Deserialize)]
 pub struct Record {
@@ -36,6 +37,13 @@ pub struct Record {
 }
 
 impl Record {
+    #[cfg(any(target_os = "macos", test))]
+    pub fn retains_observation(&self, nonce: [u8; 16]) -> bool {
+        self.nonce == Some(nonce)
+            && self.audit.is_some()
+            && matches!(self.phase, Phase::Granted | Phase::Exited { .. })
+    }
+
     pub fn grant_slot(&self) -> GrantSlot {
         self.paired_grant
             .as_ref()
@@ -292,12 +300,14 @@ impl Storage {
         replace(&self.directory, path, data)
     }
 
-    pub fn ids(&self) -> io::Result<Vec<String>> {
+    pub fn ids(&self, mut observe_name: impl FnMut(&str)) -> io::Result<Vec<String>> {
         let mut ids = Vec::new();
         for entry in fs::read_dir(&self.root)? {
             let name = entry?.file_name();
             if let Some(name) = name.to_str() {
-                if let Some(id) = name.strip_suffix(".json") {
+                if name.starts_with(OBSERVATION_PREFIX) {
+                    observe_name(name);
+                } else if let Some(id) = name.strip_suffix(".json") {
                     check_id(id)?;
                     ids.push(id.to_owned());
                 } else if name.starts_with(".record-") {
@@ -326,6 +336,25 @@ impl Storage {
             (Ok(out), Ok(err)) => Ok(Some([out, err])),
             (Err(e), _) | (_, Err(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             (Err(e), _) | (_, Err(e)) => Err(e),
+        }
+    }
+
+    pub fn prune_helper_observation(&self, _id: &str, _nonce: Option<[u8; 16]>) {
+        #[cfg(any(target_os = "macos", test))]
+        if let Some(nonce) = _nonce {
+            use crate::execution::{attempt_owner::Identity, helper_observation::sidecar};
+            if let Err(error) = sidecar::prune(
+                &self.directory,
+                &Identity {
+                    id: _id.to_owned(),
+                    nonce,
+                },
+            ) {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "chill: could not prune job {_id} helper observation: {error}"
+                );
+            }
         }
     }
 

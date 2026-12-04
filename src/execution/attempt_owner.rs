@@ -17,6 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "macos")]
+use super::helper_observation::{darwin::Sampler, sidecar};
 use super::{Running, SpawnError, StreamCapture, require_waitable_children};
 use crate::{
     invalid,
@@ -93,6 +95,14 @@ impl Identity {
             return Err(invalid("attempt control reply identity mismatch"));
         }
         Ok(reply)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn control_retired(&self, root: &Path) -> bool {
+        matches!(
+            fs::symlink_metadata(self.socket(root)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        )
     }
 
     pub fn read_receipt(&self, root: &Path) -> io::Result<Option<AttemptResult>> {
@@ -249,13 +259,15 @@ pub fn run() -> io::Result<()> {
         return Err(invalid("selected executable must be absolute"));
     }
     check_id(&identity.id)?;
-    if !storage::read_record(root, &identity.id)?.is_some_and(|record| {
+    let Some(_grant) = storage::read_record(root, &identity.id)?.filter(|record| {
         matches!(record.phase, Phase::Granted)
             && record.release.is_none()
             && record.nonce == Some(identity.nonce)
-    }) {
+    }) else {
         return Err(invalid("attempt owner requires a durable grant"));
-    }
+    };
+    #[cfg(target_os = "macos")]
+    let mut observed_helpers = None;
 
     let directory = identity.directory(root);
     // Never reuse this directory. Even a second channel for the same durable
@@ -264,7 +276,6 @@ pub fn run() -> io::Result<()> {
     let directory_fd = File::open(&directory)?;
     let root_fd = File::open(root)?;
     root_fd.sync_all()?;
-
     let socket = identity.socket(root);
     // SAFETY: the owner is single-threaded until it launches the command.
     let mask = unsafe { libc::umask(0o077) };
@@ -272,7 +283,7 @@ pub fn run() -> io::Result<()> {
     // SAFETY: restore the inherited mask before spawning the workload.
     unsafe { libc::umask(mask) };
     let listener = listener?;
-    let _socket = SocketPath(socket);
+    let socket = SocketPath(socket);
     listener.set_nonblocking(true)?;
 
     let prepared = prepare_launch(&mut handoff, root, &root_fd, &identity);
@@ -300,19 +311,38 @@ pub fn run() -> io::Result<()> {
             });
             drop(handoff);
             match spawned {
-                Ok((mut running, started_ms)) => loop {
-                    if let Some((reaped, captures, cancel_requested)) = running.finished() {
-                        break AttemptResult::Exited {
-                            outcome: reaped.outcome,
-                            observed_memory: reaped.observed_memory,
-                            captures,
-                            started_ms,
-                            finished_ms: super::now_ms(),
-                            cancel_requested,
-                        };
+                Ok((mut running, started_ms)) => {
+                    #[cfg(target_os = "macos")]
+                    let mut helpers = _grant.boot.and_then(Sampler::new);
+                    let result = run_until_finished(
+                        &mut running,
+                        |running| {
+                            let (reaped, captures, cancel_requested) = running.finished()?;
+                            Some(AttemptResult::Exited {
+                                outcome: reaped.outcome,
+                                observed_memory: reaped.observed_memory,
+                                captures,
+                                started_ms,
+                                finished_ms: super::now_ms(),
+                                cancel_requested,
+                            })
+                        },
+                        |running| {
+                            #[cfg(target_os = "macos")]
+                            if let Some(sampler) = &mut helpers
+                                && let Some(pgid) = running.observation_group()
+                            {
+                                sampler.poll(pgid);
+                            }
+                            serve_control(&listener, &identity, ControlState::Running(running));
+                        },
+                    );
+                    #[cfg(target_os = "macos")]
+                    {
+                        observed_helpers = helpers.and_then(Sampler::finish);
                     }
-                    serve_control(&listener, &identity, ControlState::Running(&mut running));
-                },
+                    result
+                }
                 Err(SpawnError::Rejected(error)) => {
                     AttemptResult::SpawnFailed(error.raw_os_error().unwrap_or(libc::EIO))
                 }
@@ -336,7 +366,26 @@ pub fn run() -> io::Result<()> {
         publisher
             .join()
             .map_err(|_| io::Error::other("attempt receipt publisher panicked"))
-    })
+    })?;
+    drop(listener);
+    drop(socket);
+
+    #[cfg(target_os = "macos")]
+    if let Some(observed) = observed_helpers
+        && let Ok(descriptor) = sidecar::reserve(&root_fd, &identity)
+    {
+        // Expiry commits before unlinking. If its unlink preceded reserve,
+        // checking the job after reserve stops this writer from reviving it.
+        let retained = storage::read_record(root, &identity.id).is_ok_and(|record| {
+            record.is_some_and(|record| record.retains_observation(identity.nonce))
+        });
+        if retained {
+            sidecar::publish(descriptor, &identity, &observed);
+        } else {
+            let _ = sidecar::prune(&root_fd, &identity);
+        }
+    }
+    Ok(())
 }
 
 fn close_inherited_descriptors() -> io::Result<()> {
@@ -441,6 +490,36 @@ enum ControlState<'a> {
     Finishing,
 }
 
+impl ControlState<'_> {
+    fn reply(self, control: Control) -> ControlReply {
+        match self {
+            // Cancel has no signal target yet. Return the current status and let
+            // callers retry once the owner has the child.
+            Self::Launching => ControlReply::Status(Status::OwnerPending),
+            Self::Running(running) => {
+                if matches!(control, Control::Cancel) {
+                    running.cancel();
+                }
+                ControlReply::Status(running.status())
+            }
+            Self::Finishing => ControlReply::Finishing,
+        }
+    }
+}
+
+fn run_until_finished<T, R>(
+    running: &mut T,
+    mut finished: impl FnMut(&mut T) -> Option<R>,
+    mut serve: impl FnMut(&mut T),
+) -> R {
+    loop {
+        if let Some(result) = finished(running) {
+            return result;
+        }
+        serve(running);
+    }
+}
+
 fn serve_launch(
     handoff: &mut UnixStream,
     identity: &Identity,
@@ -510,18 +589,7 @@ fn exchange(
     if target != *identity {
         return Err(invalid("attempt control identity mismatch"));
     }
-    let reply = match state {
-        // Cancel has no signal target yet. Return the current status and let
-        // callers retry once the owner has the child.
-        ControlState::Launching => ControlReply::Status(Status::OwnerPending),
-        ControlState::Running(running) => {
-            if matches!(control, Control::Cancel) {
-                running.cancel();
-            }
-            ControlReply::Status(running.status())
-        }
-        ControlState::Finishing => ControlReply::Finishing,
-    };
+    let reply = state.reply(control);
     send_frame(stream, &(identity, reply))
 }
 
@@ -604,6 +672,45 @@ fn same_user(stream: &UnixStream) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn completion_between_status_and_cancel_leaves_cancel_to_finishing() {
+        enum Event {
+            Pending,
+            Request(Control),
+            Exited(Outcome),
+        }
+
+        let mut events = VecDeque::from([
+            Event::Pending,
+            Event::Request(Control::Status),
+            Event::Exited(Outcome::Exit(23)),
+            Event::Request(Control::Cancel),
+        ]);
+        let outcome = run_until_finished(
+            &mut events,
+            |events| match events.pop_front() {
+                Some(Event::Pending) => None,
+                Some(Event::Exited(outcome)) => Some(outcome),
+                _ => panic!("completion must be checked before serving a request"),
+            },
+            |events| {
+                assert!(matches!(
+                    events.pop_front(),
+                    Some(Event::Request(Control::Status))
+                ));
+            },
+        );
+        assert!(matches!(outcome, Outcome::Exit(23)));
+        let Some(Event::Request(cancel @ Control::Cancel)) = events.pop_front() else {
+            panic!("cancel must still be pending after normal completion");
+        };
+        assert!(matches!(
+            ControlState::Finishing.reply(cancel),
+            ControlReply::Finishing
+        ));
+    }
 
     #[test]
     fn failed_control_service_keeps_the_joined_launch_result() {

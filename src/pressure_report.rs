@@ -20,6 +20,8 @@ use crate::{
     storage::{STAGING_PREFIX, private_dir, random, replace, validate_private_dir},
 };
 
+mod survivors;
+
 pub const REPORT_PATH: &str = "pressure/monitor.json";
 const REPORT_LIMIT: u64 = 512 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(60);
@@ -105,18 +107,16 @@ fn open_child(directory: &File, name: &CStr, flags: libc::c_int) -> io::Result<F
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-fn incident_history(root: &Path) -> io::Result<Vec<u8>> {
+fn open_private_root(root: &Path) -> io::Result<File> {
     let root = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY)
         .open(root)?;
     validate_private_dir(&root.metadata()?)?;
+    Ok(root)
+}
 
-    // Keep directory validation and the monitor file read anchored to the
-    // same directory entries, even across a concurrent report replacement.
-    let directory = open_child(&root, c"pressure", libc::O_DIRECTORY)?;
-    validate_private_dir(&directory.metadata()?)?;
-    let name = c"monitor.json";
+fn open_regular_child(directory: &File, name: &CStr) -> io::Result<File> {
     let mut metadata = MaybeUninit::<libc::stat>::uninit();
     // SAFETY: The directory fd and name are valid, and fstatat initializes
     // the stat structure on success without following a leaf symlink.
@@ -133,11 +133,25 @@ fn incident_history(root: &Path) -> io::Result<Vec<u8>> {
     }
     // SAFETY: fstatat succeeded and initialized metadata.
     if unsafe { metadata.assume_init() }.st_mode & libc::S_IFMT != libc::S_IFREG {
-        return Err(crate::invalid("pressure report must be a regular file"));
+        return Err(crate::invalid("incident evidence must be a regular file"));
     }
+    let file = open_child(directory, name, libc::O_NONBLOCK | libc::O_NOCTTY)?;
+    if !file.metadata()?.is_file() {
+        return Err(crate::invalid("incident evidence must be a regular file"));
+    }
+    Ok(file)
+}
 
-    let file = open_child(&directory, name, libc::O_NONBLOCK | libc::O_NOCTTY)?;
-    Ok(read_bounded_report(file))
+fn incident_history(root: &Path) -> io::Result<Vec<u8>> {
+    let root = open_private_root(root)?;
+    // Keep directory validation and the monitor file read anchored to the
+    // same directory entries, even across a concurrent report replacement.
+    let directory = open_child(&root, c"pressure", libc::O_DIRECTORY)?;
+    validate_private_dir(&directory.metadata()?)?;
+    Ok(read_bounded_report(open_regular_child(
+        &directory,
+        c"monitor.json",
+    )?))
 }
 
 fn nominated_report(path: &Path) -> io::Result<Vec<u8>> {
@@ -152,12 +166,20 @@ fn nominated_report(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 pub fn incident(root: &Path, args: &[OsString]) -> io::Result<i32> {
-    let attempt = match args {
+    let supplement = match args {
         [] => None,
-        [flag, path] if flag == "--attempt-report" => Some(Path::new(path)),
+        [flag, path] if flag == "--attempt-report" => Some((
+            "nominated_attempt",
+            nominated(nominated_report(Path::new(path)).ok().as_deref()),
+        )),
+        [flag, job] if flag == "--job" => {
+            let id = job.to_str().unwrap_or_default();
+            crate::protocol::check_id(id)?;
+            Some(("job_survivors", survivors::report(root, id)))
+        }
         _ => {
             return Err(crate::invalid(
-                "usage: chill incident [--attempt-report FILE]",
+                "usage: chill incident [--attempt-report FILE | --job ID]",
             ));
         }
     };
@@ -167,8 +189,8 @@ pub fn incident(root: &Path, args: &[OsString]) -> io::Result<i32> {
         Err(_) => Some(Vec::new()),
     };
     let mut view = history(report.as_deref());
-    if let Some(path) = attempt {
-        view["nominated_attempt"] = nominated(nominated_report(path).ok().as_deref());
+    if let Some((name, value)) = supplement {
+        view[name] = value;
     }
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(&mut stdout, &view)?;

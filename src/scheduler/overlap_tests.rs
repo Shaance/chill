@@ -565,7 +565,7 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
             // The unit-test executable does not implement the private owner
             // entry point. Reap its failed handoff without touching the grant.
             for owner in &mut scheduler.owners {
-                owner.wait().unwrap();
+                owner.child.wait().unwrap();
             }
         }
     }

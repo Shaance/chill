@@ -342,3 +342,23 @@ before stopping the verified fixture daemon or removing the directory.
 The reported daemon PID identifies what the fixture launched. Verify its
 current identity before any action. Leave the state intact if ownership or
 settlement remains uncertain.
+
+### Optional helper diagnostics on macOS
+
+`python3 -B design/code-proof/helper_observation_model.py` checks the ordering
+of receipt publication, descriptor reservation, expiry, unlink, and startup.
+The model allows optional directory changes to survive or be lost on crash.
+It assumes an atomic authoritative row replacement and a reserved descriptor
+that cannot recreate its unlinked name. Startup uses the existing state scan
+to discover observation files. A matching job and nonce retain the file only
+while the row has an audit and describes an active or exited grant.
+
+After fetching the locked dependencies, run
+`python3 -B design/code-proof/helper_sidecar_faults.py`. The fixture builds a
+disposable binary and drives submit, wait, incident and retirement against
+private state. It injects a pathname collision, delayed reservation and write
+across expiry, and a concurrent read across expiry. The singleton retirement
+case requires refusal during execution and again after exact receipt adoption
+while the control endpoint is held open. It then expects success after the
+endpoint retires while the optional writer is still delayed. The
+fixture verifies core status, output and receipt bytes throughout.

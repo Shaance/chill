@@ -91,6 +91,28 @@ to 512 KiB and reports the sample's CPU and footprint over its own interval.
 The current formats lack a shared boot identity and monotonic interval, so the
 workload is shown separately with correlation unavailable.
 
+On macOS, use `chill incident --job ID` to check helpers observed inside a
+finished job's process group. Chill retains up to 64 observed process identities
+per job and marks a full sample or record as truncated. Even a long-lived
+helper can be missed if it leaves the group between samples. The query checks
+the host, boot, and process birth. It reports per-process physical footprint
+when available. Footprint can include shared pages and cannot predict how much
+memory would be freed.
+When a retained observation is available, `coverage.recorded` counts just its
+distinct recorded identities. On the same boot, `coverage.current` counts
+those confirmed live, departed or replaced, and unresolved. The footprint
+counts apply only to confirmed live identities. A measured zero counts as
+available. A stale or unknown boot leaves `coverage.current` null. The
+existing `truncated` flag does not say how many identities were missed.
+New helper observations are written to a bounded, private file after the
+core attempt receipt and control socket are finished. An eligible service
+retirement can proceed after that core result is adopted, even if the
+optional write is pending. A query reports the observation as unavailable
+while the file is missing, empty, incomplete, or unreadable. When diagnostics expire, Chill removes the observation file and
+the query reports `diagnostics-not-retained`. The query stops exposing the
+observation when expiry commits. Chill then unlinks the file and retries any
+remaining expired files during startup.
+
 ## Opt a project build into the queue
 
 Put `chill` on `PATH` and give the terminal, Claude Code,
@@ -475,7 +497,7 @@ Installation copies the current executable into the state directory and register
 
 A managed build from a protected folder such as Documents can trigger a macOS folder-access prompt.
 
-To uninstall, pause, allow accepted jobs and execution owners to finish, then run `chill service remove`. Removal refuses a busy scheduler or an unresolved owner and keeps the original state directory with its job history. If removal is interrupted, repeat it to finish. While the plist remains installed, `service resume` can instead restart and reopen the managed scheduler. Completed removal leaves Paused. Start `chill serve` with the same directory and run `chill service resume` from another terminal to use it in the foreground.
+To uninstall, pause, allow accepted jobs to settle, then run `chill service remove`. Removal refuses a busy scheduler or an unresolved execution owner. An optional diagnostics write can still be pending after the exact result settles and the execution owner's control socket retires. Removal keeps the original state directory with its job history. If removal is interrupted, repeat it to finish. While the plist remains installed, `service resume` can instead restart and reopen the managed scheduler. Completed removal leaves Paused. Start `chill serve` with the same directory and run `chill service resume` from another terminal to use it in the foreground.
 
 To upgrade, keep `CHILL_STATE_DIR` pointed at the original state directory. Pause and let accepted work drain. Keep a copy of the previous `chill` executable outside the state directory until removal finishes. Use the new `chill` on your `PATH` for the following commands.
 

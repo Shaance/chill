@@ -22,7 +22,7 @@ const STATE_DIR: &str = "CHILL_STATE_DIR";
 const LEGACY_STATE_DIR: &str = "WORKSTATION_COORDINATOR_STATE_DIR";
 const USAGE: &str = "chill serve
 chill serve --experimental-pressure-monitor
-chill incident [--attempt-report FILE]
+chill incident [--attempt-report FILE | --job ID]
 chill service pause|resume|status (macOS also supports install|remove)
 chill submit|run (--key-file PATH | --key ID) [--owner LABEL] -- COMMAND [ARG ...]
 chill run -- COMMAND [ARG ...]
