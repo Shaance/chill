@@ -1,0 +1,254 @@
+//! Optional checks of configured filesystems just before claiming the FIFO slot.
+use std::{
+    collections::HashSet,
+    ffi::CString,
+    fs::OpenOptions,
+    io::{self, Read},
+    mem::MaybeUninit,
+    num::NonZeroU64,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use serde::Deserialize;
+
+use crate::{
+    execution::now_ms,
+    protocol::{AdmissionWait, AdmissionWaitReason},
+};
+
+const RETRY: Duration = Duration::from_secs(30);
+const MAX_POLICY_BYTES: usize = 64 * 1024;
+const MAX_VOLUMES: usize = 16;
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    #[serde(default)]
+    volume_floor: Vec<VolumeFloor>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VolumeFloor {
+    path: String,
+    min_free_bytes: NonZeroU64,
+}
+
+struct Blocked {
+    id: String,
+    retry_at: Instant,
+    wait: AdmissionWait,
+}
+
+pub struct DiskAdmission {
+    policy: Policy,
+    blocked: Option<Blocked>,
+}
+
+impl DiskAdmission {
+    pub fn load(root: &Path) -> io::Result<Self> {
+        let policy: Policy = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(root.join("admission-policy"))
+        {
+            Ok(file) if file.metadata()?.is_file() => {
+                let mut bytes = Vec::new();
+                file.take((MAX_POLICY_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() > MAX_POLICY_BYTES {
+                    return Err(crate::invalid("admission-policy exceeds 64 KiB"));
+                }
+                serde_json::from_slice(&bytes)?
+            }
+            Ok(_) => return Err(crate::invalid("admission-policy must be a regular file")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Policy::default(),
+            Err(error) => return Err(error),
+        };
+        if policy.volume_floor.len() > MAX_VOLUMES {
+            return Err(crate::invalid(
+                "admission-policy supports at most 16 volume floors",
+            ));
+        }
+        let mut paths = HashSet::new();
+        for floor in &policy.volume_floor {
+            let path = Path::new(&floor.path);
+            if floor.path.len() >= libc::PATH_MAX as usize {
+                return Err(crate::invalid(
+                    "admission-policy path exceeds the platform path limit",
+                ));
+            }
+            if !path.is_absolute() || floor.path.contains('\0') || !paths.insert(path) {
+                return Err(crate::invalid(
+                    "admission-policy volume_floor paths must be unique absolute paths without NUL",
+                ));
+            }
+        }
+        Ok(Self {
+            policy,
+            blocked: None,
+        })
+    }
+
+    pub fn allows(&mut self, id: &str) -> bool {
+        if self
+            .blocked
+            .as_ref()
+            .is_some_and(|blocked| blocked.id == id && Instant::now() < blocked.retry_at)
+        {
+            return false;
+        }
+        self.blocked = self.policy.volume_floor.iter().find_map(|floor| {
+            let reason = match available_bytes(&floor.path) {
+                Some(free_bytes) if free_bytes >= floor.min_free_bytes.get() => return None,
+                Some(free_bytes) => AdmissionWaitReason::BelowFloor { free_bytes },
+                None => AdmissionWaitReason::Unknown,
+            };
+            Some(Blocked {
+                id: id.to_owned(),
+                retry_at: Instant::now() + RETRY,
+                wait: AdmissionWait {
+                    path: floor.path.clone(),
+                    floor_bytes: floor.min_free_bytes,
+                    checked_at_ms: now_ms(),
+                    reason,
+                },
+            })
+        });
+        self.blocked.is_none()
+    }
+
+    pub fn wait_for(&self, id: &str) -> Option<&AdmissionWait> {
+        self.blocked
+            .as_ref()
+            .filter(|blocked| blocked.id == id)
+            .map(|blocked| &blocked.wait)
+    }
+
+    pub fn retry_in(&self) -> Option<Duration> {
+        self.blocked
+            .as_ref()
+            .map(|blocked| blocked.retry_at.saturating_duration_since(Instant::now()))
+    }
+
+    pub fn clear(&mut self) {
+        self.blocked = None;
+    }
+}
+
+fn available_bytes(path: &str) -> Option<u64> {
+    let path = CString::new(path).ok()?;
+    // Darwin's statvfs narrows the block counts to 32 bits.
+    #[cfg(target_os = "macos")]
+    let measure = libc::statfs;
+    #[cfg(not(target_os = "macos"))]
+    let measure = libc::statvfs;
+    let mut stats = MaybeUninit::uninit();
+    // SAFETY: the path is NUL terminated and stats has the selected syscall's layout.
+    if unsafe { measure(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: the successful filesystem read initialized the result.
+    let stats = unsafe { stats.assume_init() };
+    #[cfg(target_os = "macos")]
+    let unit = stats.f_bsize;
+    #[cfg(not(target_os = "macos"))]
+    let unit = stats.f_frsize;
+    bytes_from_blocks(
+        u128::from(stats.f_bavail),
+        u128::from(stats.f_blocks),
+        u128::from(unit),
+    )
+}
+
+fn bytes_from_blocks(available: u128, total: u128, unit: u128) -> Option<u64> {
+    if unit == 0 || available > total {
+        return None;
+    }
+    u64::try_from(available.checked_mul(unit)?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn disk_floor_preserves_block_counts_above_u32() {
+        assert_eq!(bytes_from_blocks(2 << 28, 17 << 28, 4096), Some(2 << 40));
+        assert_eq!(bytes_from_blocks(17 << 28, 18 << 28, 4096), Some(17 << 40));
+        assert_eq!(bytes_from_blocks(2, 1, 4096), None);
+        assert_eq!(bytes_from_blocks(1, 2, 0), None);
+        assert_eq!(
+            bytes_from_blocks(u128::from(u64::MAX), u128::from(u64::MAX), 2),
+            None
+        );
+    }
+
+    #[test]
+    fn disk_policy_bounds_path_bytes_file_bytes_and_probe_count() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("admission-policy");
+        let write_floors = |floors: Vec<serde_json::Value>| {
+            fs::write(
+                &file,
+                serde_json::to_vec(&serde_json::json!({"volume_floor": floors})).unwrap(),
+            )
+            .unwrap();
+        };
+        let floor = |path: &str| serde_json::json!({"path": path, "min_free_bytes": 1});
+        let mut path = format!("/{}", "é".repeat((libc::PATH_MAX as usize - 2) / 2));
+        path.extend(std::iter::repeat_n(
+            'x',
+            libc::PATH_MAX as usize - 1 - path.len(),
+        ));
+        assert_eq!(path.len(), libc::PATH_MAX as usize - 1);
+        write_floors(vec![floor(&path)]);
+        assert!(DiskAdmission::load(root.path()).is_ok());
+        path.push('x');
+        assert!(path.chars().count() < libc::PATH_MAX as usize);
+        write_floors(vec![floor(&path)]);
+        assert!(DiskAdmission::load(root.path()).is_err());
+
+        let floors = (0..=MAX_VOLUMES)
+            .map(|n| floor(&format!("/volume-{n}")))
+            .collect::<Vec<_>>();
+        write_floors(floors[..MAX_VOLUMES].to_vec());
+        assert!(DiskAdmission::load(root.path()).is_ok());
+        write_floors(floors);
+        assert!(DiskAdmission::load(root.path()).is_err());
+
+        let mut policy = b"{}".to_vec();
+        policy.resize(MAX_POLICY_BYTES, b' ');
+        fs::write(&file, &policy).unwrap();
+        assert!(DiskAdmission::load(root.path()).is_ok());
+        policy.push(b' ');
+        fs::write(file, policy).unwrap();
+        assert!(DiskAdmission::load(root.path()).is_err());
+    }
+
+    #[test]
+    fn disk_policy_rejects_invalid_floors_at_load() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("admission-policy");
+        for policy in [
+            r#"{"volume_floor":[{"path":"/managed","min_free_bytes":0}]}"#,
+            r#"{"volume_floor":[{"path":"relative","min_free_bytes":1}]}"#,
+            r#"{"volume_floor":[{"path":"/v","min_free_bytes":1},{"path":"/v/","min_free_bytes":2}]}"#,
+            r#"{"volume_floor":[{"path":"/bad\u0000path","min_free_bytes":9}]}"#,
+            r#"{"volume_floor":[{"path":"/v","min_free_bytes":1,"future":true}]}"#,
+            r#"{"volume_floor":null}"#,
+        ] {
+            fs::write(&file, policy).unwrap();
+            assert!(DiskAdmission::load(root.path()).is_err(), "{policy}");
+        }
+        fs::write(
+            file,
+            r#"{"volume_floor":[{"path":"/valid-but-may-be-absent","min_free_bytes":1}]}"#,
+        )
+        .unwrap();
+        assert!(DiskAdmission::load(root.path()).is_ok());
+    }
+}

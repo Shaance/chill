@@ -12,8 +12,9 @@ use std::{
 use crate::{
     execution::now_ms,
     protocol::{
-        Admission, Capture, Invocation, Outcome, Owner, RecentStatus, Recovery, Release,
-        ReleaseOrigin, Reply, Request, Status, TermAttempt, check_id, read_frame, send_frame,
+        Admission, AdmissionWaitReason, Capture, Invocation, Outcome, Owner, RecentStatus,
+        Recovery, Release, ReleaseOrigin, Reply, Request, Status, TermAttempt, check_id,
+        read_frame, send_frame,
     },
     server::{SOCKET, TIMEOUT},
     storage::{private_dir, random},
@@ -173,6 +174,7 @@ pub fn observe(root: &Path, args: &[OsString], waiting: bool) -> io::Result<i32>
             owner,
             audit,
             recovery,
+            admission_wait,
             ..
         } = reply
         else {
@@ -202,6 +204,19 @@ pub fn observe(root: &Path, args: &[OsString], waiting: bool) -> io::Result<i32>
                 if let Some(timestamp) = timestamp {
                     print!(" {label}={timestamp}");
                 }
+            }
+        }
+        if let Some(wait) = admission_wait {
+            let (label, free) = match wait.reason {
+                AdmissionWaitReason::BelowFloor { free_bytes } => ("below_floor", Some(free_bytes)),
+                AdmissionWaitReason::Unknown => ("unknown", None),
+            };
+            print!(
+                " admission_wait={label} path={:?} floor_bytes={} checked_at_ms={}",
+                wait.path, wait.floor_bytes, wait.checked_at_ms
+            );
+            if let Some(free) = free {
+                print!(" free_bytes={free}");
             }
         }
         if let Some(Recovery::Released(release)) = &recovery {

@@ -1,0 +1,11 @@
+--- a/src/scheduler.rs
++++ b/src/scheduler.rs
+@@ -177,7 +177,7 @@
+     pub fn run(&mut self, inbox: Receiver<Mail>) -> io::Result<()> {
+         loop {
+             self.advance()?;
+-            let mut timeout = self.disk_admission.retry_in();
++            let mut timeout = None::<Duration>;
+             if !self.owners.is_empty()
+                 || self
+                     .holder

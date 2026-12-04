@@ -302,6 +302,176 @@ fn held_build() -> String {
     )
 }
 
+fn configure_disk_floors(fixture: &Fixture, floors: &[(&Path, u64)]) {
+    let floors: Vec<_> = floors
+        .iter()
+        .map(|(path, min_free_bytes)| serde_json::json!({"path": path, "min_free_bytes": min_free_bytes}))
+        .collect();
+    let policy = serde_json::json!({"volume_floor": floors});
+    fs::write(
+        fixture.path("admission-policy"),
+        serde_json::to_vec(&policy).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn disk_floor_retries_the_fifo_head_without_client_activity_even_while_paused() {
+    let mut fixture = Fixture::stopped();
+    let volume = fixture.path("volume");
+    let available = fixture.path("available-volume");
+    fs::create_dir(&available).unwrap();
+    configure_disk_floors(&fixture, &[(&available, 1), (&volume, 1)]);
+    fixture.start();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let mut caller = fixture
+            .command()
+            .args(["run", "--", "/bin/sh", "-c", "touch departed-started"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let abandoned = fixture.queued_caller(&mut caller);
+        let status = || {
+            successful_text(
+                fixture
+                    .command()
+                    .args(["status", &abandoned])
+                    .output()
+                    .unwrap(),
+            )
+        };
+        let waiting = status();
+        caller.kill().unwrap();
+        assert!(!caller.wait().unwrap().success());
+        assert!(waiting.contains("admission_wait=unknown"), "{waiting}");
+        until(|| status().contains("owner_departed"));
+        assert!(!fixture.path("departed-started").exists());
+    }
+    fixture.submit("disk-a", &held_build());
+    fixture.submit(
+        "disk-b",
+        "test -f finished && touch b-started && printf successor",
+    );
+    let blocked = fixture.status("disk-a");
+    assert!(
+        blocked.contains(" queued ") && blocked.contains("admission_wait=unknown"),
+        "{blocked}"
+    );
+    assert!(blocked.contains("floor_bytes=1") && blocked.contains("checked_at_ms="));
+    assert!(
+        blocked.contains(&format!("path={:?}", volume.to_str().unwrap())),
+        "{blocked}"
+    );
+    assert!(!blocked.contains(" free_bytes=") && !blocked.contains("granted_ms="));
+    assert_eq!(fixture.status("disk-a"), blocked);
+    assert!(!fixture.status("disk-b").contains("admission_wait="));
+    assert!(
+        successful_text(
+            fixture
+                .command()
+                .args(["service", "pause"])
+                .output()
+                .unwrap()
+        )
+        .contains("admission=paused")
+    );
+
+    assert_eq!(
+        fixture.status("disk-a"),
+        blocked,
+        "pause bypassed the disk floor"
+    );
+    assert!(!fixture.path("started").exists());
+
+    fs::create_dir(volume).unwrap();
+    // Read fixture files only. Status/wait clients would mask a missing timer.
+    let deadline = Instant::now() + Duration::from_secs(38);
+    while !fixture.path("started").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "disk-blocked head did not wake without a client"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!fixture.path("b-started").exists());
+    assert!(!fixture.status("disk-a").contains("admission_wait="));
+    fs::write(fixture.path("release"), []).unwrap();
+    assert_eq!(fixture.wait("disk-a").status.code(), Some(7));
+    assert_eq!(successful_text(fixture.wait("disk-b")), "successor");
+}
+
+#[test]
+fn disk_floor_is_opt_in_and_reports_below_floor_without_granting() {
+    let mut fixture = Fixture::new();
+    fixture.submit("default", "printf ordinary");
+    assert_eq!(successful_text(fixture.wait("default")), "ordinary");
+    assert!(!fixture.status("default").contains("admission_wait="));
+    fixture.stop();
+
+    let volume = fixture.path("volume");
+    fs::create_dir(&volume).unwrap();
+    let output = successful_text(Command::new("df").arg("-Pk").arg(&volume).output().unwrap());
+    let total_kib: u64 = output
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let floor = total_kib.checked_mul(1024).unwrap().checked_add(1).unwrap();
+    configure_disk_floors(&fixture, &[(&volume, floor)]);
+    fixture.start();
+    fixture.submit("below", "touch ran-below-floor");
+    let status = fixture.status("below");
+    assert!(
+        status.contains(" queued ") && status.contains("admission_wait=below_floor"),
+        "{status}"
+    );
+    assert!(status.contains(&format!("floor_bytes={floor}")));
+    let free: u64 = status
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("free_bytes="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(free < floor && !status.contains("granted_ms="));
+    assert!(
+        successful_text(fixture.request("cancel", "below").output().unwrap()).contains("cancelled")
+    );
+    assert!(!fixture.path("ran-below-floor").exists());
+}
+
+#[test]
+fn losing_the_configured_volume_does_not_interrupt_an_existing_holder() {
+    let mut fixture = Fixture::stopped();
+    let volume = fixture.path("volume");
+    fs::create_dir(&volume).unwrap();
+    configure_disk_floors(&fixture, &[(&volume, 1)]);
+    fixture.start();
+    fixture.submit("active", &held_build());
+    until(|| fixture.path("started").exists());
+    fs::remove_dir(volume).unwrap();
+    fixture.submit("next", "touch ran-next");
+    assert!(fixture.status("active").contains("running pid="));
+    assert!(!fixture.status("next").contains("admission_wait="));
+
+    fs::write(fixture.path("release"), []).unwrap();
+    let result = fixture.wait("active");
+    assert_eq!(result.status.code(), Some(7));
+    assert_eq!(result.stdout, b"stdout\0\xff");
+    assert_eq!(result.stderr, b"stderr\0\xfe");
+    let blocked = fixture.status("next");
+    assert!(blocked.contains("admission_wait=unknown") && !blocked.contains("granted_ms="));
+    assert!(
+        successful_text(fixture.request("cancel", "next").output().unwrap()).contains("cancelled")
+    );
+    assert!(!fixture.path("ran-next").exists());
+}
+
 #[test]
 fn cli_reports_the_chill_name() {
     let fixture = Fixture::stopped();
