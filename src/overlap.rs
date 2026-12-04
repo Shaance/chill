@@ -578,7 +578,7 @@ mod tests {
             },
             cpu: Some(CpuTicks(ticks)),
         };
-        let check = |elapsed, input, output, idle, input_limit| {
+        let check = |elapsed: u64, input, output, idle, input_limit| {
             let mut overlap = Overlap::new(arithmetic_policy(u64::MAX, input_limit));
             assert_eq!(
                 overlap.check_host(capture(1_000_000, [0; 4], 0, 0)).0,
