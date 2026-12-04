@@ -811,7 +811,7 @@ impl Scheduler {
                 owner: record.owner.clone(),
                 lengths,
                 recovery,
-                audit,
+                audit: audit.map(Box::new),
                 overlap_wait: if matches!(status, Status::Queued) {
                     self.overlap_wait_for(id)
                 } else {

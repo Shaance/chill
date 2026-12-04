@@ -483,7 +483,7 @@ pub enum Reply {
         #[serde(default)]
         owner: Option<Owner>,
         lengths: Option<[u64; 2]>,
-        audit: Option<Audit>,
+        audit: Option<Box<Audit>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recovery: Option<Recovery>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -632,9 +632,25 @@ mod tests {
             "workload_memory": "unknown",
             "sample_mono_us": 4
         });
+        let mut advised = observed.clone();
+        advised["Job"]["audit"]["second_slot_advice"] = json!({
+            "check": {"decision": "eligible"},
+            "checked_at_ms": 12,
+            "inputs": {"cpu": {"idle_ticks": 5, "total_ticks": 10, "min_idle_basis_points": 5000}}
+        });
+        let malformed = serde_json::to_string(&advised)
+            .unwrap()
+            .replace(r#""idle_ticks":5"#, r#""idle_ticks":1e9999"#);
+        let reply: Reply = serde_json::from_str(&malformed).unwrap();
+        let mut without_inputs = advised.clone();
+        without_inputs["Job"]["audit"]["second_slot_advice"]
+            .as_object_mut()
+            .unwrap()
+            .remove("inputs");
+        assert_eq!(serde_json::to_value(reply).unwrap(), without_inputs);
         let released = json!({"Released": {"origin": "VerifiedReboot", "released_ms": u64::MAX}});
         let offer = json!({"Offer": "a".repeat(32)});
-        for frame in [plain, observed] {
+        for frame in [plain, observed, advised] {
             for recovery in [
                 None,
                 Some(Value::Null),
@@ -645,7 +661,8 @@ mod tests {
                 if let Some(value) = &recovery {
                     input["Job"]["recovery"] = value.clone();
                 }
-                let reply: Reply = serde_json::from_value(input).unwrap();
+                let reply: Reply =
+                    serde_json::from_slice(&serde_json::to_vec(&input).unwrap()).unwrap();
                 let mut expected = frame.clone();
                 if let Some(value) = recovery.filter(|value| !value.is_null()) {
                     expected["Job"]["recovery"] = value;
