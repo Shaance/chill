@@ -23,7 +23,14 @@ GRANT_CAPTURE = """pub fn read_resources() -> Resources {
 FIXTURE_CAPTURE = """pub fn read_resources() -> Resources {
     use std::sync::atomic::{AtomicU32, Ordering};
     static STEP: AtomicU32 = AtomicU32::new(0);
+    static SWAP_OUT_PAGES: AtomicU32 = AtomicU32::new(0);
     let tick = STEP.fetch_add(1, Ordering::Relaxed) + 1;
+    let out_pages = if std::path::Path::new("paging-blocked").is_file() {
+        let delta = 1 + tick % 2;
+        SWAP_OUT_PAGES.fetch_add(delta, Ordering::Relaxed) + delta
+    } else {
+        SWAP_OUT_PAGES.load(Ordering::Relaxed)
+    };
     let nanos = u64::from(tick) * 1_000_000_000;
     Resources {
         memory: Sample {
@@ -42,7 +49,7 @@ FIXTURE_CAPTURE = """pub fn read_resources() -> Resources {
             swap: Some(SwapCounters {
                 page_bytes: 4096,
                 in_pages: u64::from(100 + 3 * tick - (tick % 2)),
-                out_pages: if tick >= 2 && std::path::Path::new("pulse-paging").is_file() { 1 } else { 0 },
+                out_pages: u64::from(out_pages),
             }),
         },
         cpu: Some(CpuTicks([(100 + tick) * tick, 10 * tick, 0, 0])),
@@ -111,12 +118,11 @@ def require_compared_inputs(reading, min_idle, *, paging_denied=False):
         "advice_paging_window_us": 1_000_000,
         "advice_paging_page_bytes": 4096,
         "advice_swap_in_pages": 2 if tick % 2 else 4,
-        "advice_swap_out_pages": int(paging_denied),
+        "advice_swap_out_pages": (1 + tick % 2) if paging_denied else 0,
         "advice_max_swap_in_bytes_per_sec": 16384,
         "advice_max_swap_out_bytes_per_sec": 0,
     }
     if paging_denied:
-        assert tick == 2, reading
         assert fields.get("advice_cpu") == "not_compared", reading
         assert "advice_cpu_idle_ticks" not in fields, reading
     else:
@@ -124,6 +130,7 @@ def require_compared_inputs(reading, min_idle, *, paging_denied=False):
                         advice_min_cpu_idle_basis_points=min_idle)
     for name, value in expected.items():
         assert fields.get(name) == str(value), (name, value, reading)
+    return tick
 
 
 def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=False,
@@ -147,7 +154,7 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
     if observe and deferred == "pressure":
         (root / "warn-pressure").touch()
     if observe and deferred == "paging":
-        (root / "pulse-paging").touch()
+        (root / "paging-blocked").touch()
     scratch = (2**64 - 2) // 2 if observe and deferred == "disk_below_floor" else 1
     policy = {
         "volume_floor": [{"path": str(root), "min_free_bytes": 1}],
@@ -319,12 +326,12 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
             label = "second_slot_advice" if observe else "overlap_wait"
             reading = ""
 
-            def expected_decision():
+            def expected_decision(decision):
                 nonlocal reading
                 reading = status(second_job)
-                return f"{label}={deferred}" in reading
+                return f"{label}={decision}" in reading
 
-            until(expected_decision, "expected profile decision not observed", 8)
+            until(lambda: expected_decision(deferred), "expected profile decision not observed", 8)
             second = record(second_job)
             assert first["phase"] == "Granted" and "paired_grant" not in first
             problem = "observe mode consumed a second grant" if observe else "deferred contender acquired a grant"
@@ -339,14 +346,18 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
                     assert f"advice_pressure={expected_pressure}" in reading
                 else:
                     assert "advice_pressure=" not in reading
-                if deferred in ("eligible", "paging"):
-                    require_compared_inputs(reading, min_idle, paging_denied=deferred == "paging")
+                if deferred == "eligible":
+                    require_compared_inputs(reading, min_idle)
+                elif deferred == "paging":
+                    denied_tick = require_compared_inputs(reading, min_idle, paging_denied=True)
+                    # Keep the denial available until status has seen it.
+                    (root / "paging-blocked").unlink()
+                    until(lambda: expected_decision("eligible"),
+                          "expected a fresh fitting comparison after paging cleared", 8)
+                    assert require_compared_inputs(reading, min_idle) > denied_tick
+                    ungranted(second_job, "Queued")
                 else:
                     assert "advice_paging=not_compared" in reading and "advice_cpu=not_compared" in reading
-                if deferred == "paging":
-                    until(lambda: "second_slot_advice=eligible" in status(second_job),
-                          "expected a fresh fitting comparison after paging cleared", 8)
-                    ungranted(second_job, "Queued")
         else:
             second = record(second_job)
 
