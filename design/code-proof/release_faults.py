@@ -264,6 +264,15 @@ if __name__ == "__main__":
         scheduler = copy / "src/scheduler.rs"
         replace_once(scheduler, "const ADMISSION_CAPACITY: usize = 1;",
                      "const ADMISSION_CAPACITY: usize = 2;")
+        replace_once(scheduler, "            host_memory::read_pressure,", """
+            || Some(if critical.exists() {
+                host_memory::Level::Critical
+            } else {
+                host_memory::Level::Normal
+            }),""")
+        replace_once(scheduler, "    fn advance(&mut self) -> io::Result<()> {",
+                     """    fn advance(&mut self) -> io::Result<()> {
+        let critical = self.storage.root().join("fixture-critical");""")
         binary = build(copy, target=copy / "target")
         for stage in ("before-release", "after-release", "cleanup-intent"):
             pair_drill(client, binary, copy / f"pair-{stage}", stage)

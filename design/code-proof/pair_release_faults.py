@@ -122,7 +122,12 @@ def pair_drill(client, injected, root, stage, *, mutant=False):
 
     try:
         daemon = start()
+        critical = root / "fixture-critical"
         for job, label in ((A, "a"), (B, "b")):
+            if job == B:
+                # A's exact owner is already running. This is an occupied-slot
+                # recovery fixture, so first-slot pressure must not block B.
+                critical.touch()
             cli("submit", "--key", job, "--", sys.executable, "-c", WORK, label)
             until(lambda: (root / f"{label}.ready").exists(), f"job {label} did not run")
             grant = json.loads(records[job].read_bytes())
@@ -146,6 +151,7 @@ def pair_drill(client, injected, root, stage, *, mutant=False):
         assert b_grant["paired_grant"] == {
             "slot": "second", "peer_id": A, "peer_nonce": a_grant["nonce"],
         }
+        critical.unlink()
         before_cancel = saved(records[B]) | b_output
         cli("cancel", A, contains="cancel_requested=term signalled")
         until((root / "a.term").exists, "exact live cancel never reached A")

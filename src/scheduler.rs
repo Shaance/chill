@@ -1123,15 +1123,21 @@ impl Scheduler {
                     Err(reason) => GrantCheck::Defer(reason, Some(host)),
                 }
             }
-            (_, None) if admission.allows_first(&head.id, clock) => {
+            (_, held) => {
+                let allowed = if held.is_none() {
+                    admission.allows_first(&head.id, clock)
+                } else {
+                    admission.allows_disk(&head.id, 0, clock)
+                };
+                if !allowed {
+                    return GrantCheck::AdmissionBlocked;
+                }
                 let plan = head
                     .classified
                     .clone()
                     .map_or(LaunchPlan::Standard, LaunchPlan::Reserved);
                 GrantCheck::Ready(plan, None)
             }
-            (_, None) => GrantCheck::AdmissionBlocked,
-            (None, Some(_)) => unreachable!("serial occupancy is checked before planning"),
         }
     }
 
