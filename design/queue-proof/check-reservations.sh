@@ -45,6 +45,11 @@ safe-c2|QueueReservations|reservation-cases/safe-c2.cfg|0|No error has been foun
 refines-c1|QueueReservations|reservation-cases/refines-c1.cfg|0|No error has been found.
 progress-c1|QueueReservations|reservation-cases/progress-c1.cfg|0|No error has been found.
 progress-c2|QueueReservations|reservation-cases/progress-c2.cfg|0|No error has been found.
+first-pressure-safety|QueueReservationsFirstGrant|reservation-cases/first-pressure-safety.cfg|0|No error has been found.
+first-pressure|QueueReservationsFirstGrant|reservation-cases/first-pressure.cfg|0|No error has been found.
+first-pressure-witness|QueueReservationsFirstGrant|reservation-cases/first-pressure-witness.cfg|12|Invariant NeverThirdGrantAtWarning is violated.
+first-pressure-bypass|QueueReservationsFirstGrant|reservation-cases/first-pressure-bypass.cfg|13|Action property CriticalBlocksFirstGrant is violated.
+first-pressure-normal-only|QueueReservationsFirstGrant|reservation-cases/first-pressure-normal-only.cfg|13|Temporal properties were violated.
 drop-held|QueueReservations|reservation-cases/drop-held.cfg|12|Invariant ReservationsRepresentUnresolved is violated.
 skip-head|QueueReservations|reservation-cases/skip-head.cfg|12|Invariant FIFO is violated.
 small-unfamiliar|QueueReservations|reservation-cases/small-unfamiliar.cfg|12|Invariant UnfamiliarExclusive is violated.

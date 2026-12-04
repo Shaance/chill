@@ -10,11 +10,11 @@ use std::{
 use crate::{
     admission_preview::Sampler,
     caller::Caller,
-    disk_admission::DiskAdmission,
     execution::{
         attempt_owner::{self, Control},
         now_ms,
     },
+    head_admission::HeadAdmission,
     history::History,
     host_memory,
     overlap::{Classified, Classifier, Mode, Overlap},
@@ -79,7 +79,7 @@ struct HostComparison {
 
 enum GrantCheck {
     Ready(LaunchPlan, Option<HostComparison>),
-    Disk,
+    AdmissionBlocked,
     KeepPrevious,
     Defer(OverlapWaitReason, Option<HostComparison>),
 }
@@ -107,7 +107,7 @@ impl GrantCheck {
                     sample,
                 )
             }
-            Self::Disk => {
+            Self::AdmissionBlocked => {
                 let wait = disk?;
                 let check = match &wait.reason {
                     AdmissionWaitReason::BelowFloor { .. } => SecondSlotCheck::DiskBelowFloor,
@@ -166,7 +166,7 @@ pub struct Scheduler {
     boot: Option<BootEvidence>,
     history: History,
     admission_preview: Sampler,
-    disk_admission: DiskAdmission,
+    head_admission: HeadAdmission,
     overlap: Option<Overlap>,
     overlap_wait: Option<(String, String, OverlapWait)>,
 }
@@ -174,7 +174,7 @@ pub struct Scheduler {
 impl Scheduler {
     pub fn replay(storage: Storage, boot: Option<BootEvidence>) -> io::Result<Self> {
         let admission = storage.admission()?;
-        let (disk_admission, overlap) = DiskAdmission::load(storage.root())?;
+        let (head_admission, overlap) = HeadAdmission::load(storage.root())?;
         #[cfg(any(target_os = "macos", test))]
         let crate::storage::ReplayInventory { ids, observations } = storage.replay_inventory()?;
         #[cfg(not(any(target_os = "macos", test)))]
@@ -214,7 +214,7 @@ impl Scheduler {
             owners: Vec::new(),
             history: History::default(),
             admission_preview: Sampler::new(host_memory::continuous_mono_us()),
-            disk_admission,
+            head_admission,
             overlap,
             overlap_wait: None,
         };
@@ -286,12 +286,21 @@ impl Scheduler {
     }
 
     pub fn run(&mut self, inbox: Receiver<Mail>) -> io::Result<()> {
+        self.run_with(inbox, Instant::now, Self::advance)
+    }
+
+    fn run_with(
+        &mut self,
+        inbox: Receiver<Mail>,
+        clock: impl Fn() -> Instant,
+        mut advance: impl FnMut(&mut Self) -> io::Result<()>,
+    ) -> io::Result<()> {
         loop {
-            self.advance()?;
+            advance(self)?;
             let mut timeout = self
                 .holders
                 .is_empty()
-                .then(|| self.disk_admission.retry_in())
+                .then(|| self.head_admission.retry_in_at(clock()))
                 .flatten();
             if !self.owners.is_empty()
                 || self.holders.values().any(|hold| hold.next_probe.is_some())
@@ -661,6 +670,9 @@ impl Scheduler {
         }
         if let Some(index) = self.waiting.iter().position(|job| job.id == id) {
             let queued = self.waiting.remove(index).expect("queued job found");
+            if index == 0 {
+                self.head_admission.clear();
+            }
             if let Some(audit) = record.audit.as_mut() {
                 audit.second_slot_advice = queued
                     .record
@@ -854,7 +866,15 @@ impl Scheduler {
                 admission_wait: if queued
                     && (!self.observes_second_slot() || self.holders.is_empty())
                 {
-                    self.disk_admission.wait_for(id).cloned().map(Box::new)
+                    self.head_admission.wait_for(id).cloned().map(Box::new)
+                } else {
+                    None
+                },
+                critical_pressure_checked_at_ms: if queued
+                    && self.holders.is_empty()
+                    && self.waiting.front().is_some_and(|head| head.id == id)
+                {
+                    self.head_admission.critical_pressure_at(id)
                 } else {
                     None
                 },
@@ -864,13 +884,18 @@ impl Scheduler {
     }
 
     fn advance(&mut self) -> io::Result<()> {
-        self.advance_with(Instant::now, host_memory::read_resources)
+        self.advance_with(
+            Instant::now,
+            host_memory::read_resources,
+            host_memory::read_pressure,
+        )
     }
 
     fn advance_with(
         &mut self,
         clock: impl Fn() -> Instant,
         read_host: impl Fn() -> host_memory::Resources,
+        read_pressure: impl Fn() -> Option<host_memory::Level>,
     ) -> io::Result<()> {
         let now = clock();
         self.owners
@@ -895,7 +920,7 @@ impl Scheduler {
             ADMISSION_CAPACITY
         };
         if (self.holders.len() >= capacity && !observing_pair) || self.blocking_offer().is_some() {
-            self.disk_admission.clear();
+            self.head_admission.clear();
             self.overlap_wait = None;
             return Ok(());
         }
@@ -911,10 +936,14 @@ impl Scheduler {
                 head,
                 held.map(|(_, holder)| holder),
                 self.overlap.as_mut(),
-                &mut self.disk_admission,
+                &mut self.head_admission,
                 now,
+                &clock,
                 &read_host,
             );
+            let critical = held.is_none()
+                && matches!(check, GrantCheck::Ready(..))
+                && read_pressure() == Some(host_memory::Level::Critical);
             // Check a keyless caller after resource reads and before claiming a permit.
             let withdrawal = match head.caller.as_ref().map(Caller::departed) {
                 None | Some(Ok(false)) => None,
@@ -929,7 +958,7 @@ impl Scheduler {
                     .then(|| head.record.audit.and_then(|audit| audit.second_slot_advice))
                     .flatten();
                 if let Some(advice) =
-                    check.second_slot_advice(self.disk_admission.wait_for(&head.id), previous)
+                    check.second_slot_advice(self.head_admission.wait_for(&head.id), previous)
                 {
                     let holder_id = holder_id.clone();
                     let head = self.waiting.front_mut().expect("FIFO head just inspected");
@@ -964,12 +993,17 @@ impl Scheduler {
                     return Ok(());
                 }
                 (GrantCheck::KeepPrevious, None) => return Ok(()),
-                (GrantCheck::Disk, None) => {
+                (GrantCheck::AdmissionBlocked, None) => {
                     self.overlap_wait = None;
                     return Ok(());
                 }
             };
-            self.disk_admission.clear();
+            if critical && withdrawal.is_none() {
+                self.head_admission
+                    .hold_for_critical_pressure(&head.id, clock());
+                return Ok(());
+            }
+            self.head_admission.clear();
             self.overlap_wait = None;
             let Queued {
                 id,
@@ -1037,7 +1071,7 @@ impl Scheduler {
             }
             break;
         }
-        self.disk_admission.clear();
+        self.head_admission.clear();
         self.overlap_wait = None;
         Ok(())
     }
@@ -1046,34 +1080,35 @@ impl Scheduler {
         head: &Queued,
         held: Option<&Holder>,
         overlap: Option<&mut Overlap>,
-        disk: &mut DiskAdmission,
+        admission: &mut HeadAdmission,
         now: Instant,
+        clock: &impl Fn() -> Instant,
         read_host: impl FnOnce() -> host_memory::Resources,
     ) -> GrantCheck {
         use OverlapWaitReason::*;
         match (overlap, held) {
             (Some(overlap), Some(hold)) => {
                 if !matches!(hold.state.status(), Status::Running { .. }) {
-                    disk.clear();
+                    admission.clear();
                     return GrantCheck::Defer(HolderNotRunning, None);
                 }
                 let Some(held) = hold.estimate else {
-                    disk.clear();
+                    admission.clear();
                     return GrantCheck::Defer(IncumbentEstimateUnavailable, None);
                 };
                 let Some(candidate) = &head.classified else {
-                    disk.clear();
+                    admission.clear();
                     return GrantCheck::Defer(CandidateUnclassified, None);
                 };
                 let Some(scratch) = overlap.combined_scratch(held, candidate.estimate) else {
-                    disk.clear();
+                    admission.clear();
                     return GrantCheck::Defer(ReserveBudget, None);
                 };
                 if !overlap.begin_probe(now) {
                     return GrantCheck::KeepPrevious;
                 }
-                if !disk.allows(&head.id, scratch) {
-                    return GrantCheck::Disk;
+                if !admission.allows_disk(&head.id, scratch, clock) {
+                    return GrantCheck::AdmissionBlocked;
                 }
                 let sample = read_host();
                 let (decision, inputs) = overlap.check_host(sample);
@@ -1088,14 +1123,15 @@ impl Scheduler {
                     Err(reason) => GrantCheck::Defer(reason, Some(host)),
                 }
             }
-            (_, _) if disk.allows(&head.id, 0) => {
+            (_, None) if admission.allows_first(&head.id, clock) => {
                 let plan = head
                     .classified
                     .clone()
                     .map_or(LaunchPlan::Standard, LaunchPlan::Reserved);
                 GrantCheck::Ready(plan, None)
             }
-            _ => GrantCheck::Disk,
+            (_, None) => GrantCheck::AdmissionBlocked,
+            (None, Some(_)) => unreachable!("serial occupancy is checked before planning"),
         }
     }
 
@@ -1429,6 +1465,9 @@ fn mark_finished(record: &mut Record, phase: Phase) -> u64 {
 
 #[cfg(test)]
 mod admission_preview_tests;
+
+#[cfg(test)]
+mod first_grant_tests;
 
 #[cfg(test)]
 mod overlap_tests;

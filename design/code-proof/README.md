@@ -260,21 +260,25 @@ The opt-in queue policy in [Usage](../../docs/usage.md#set-an-optional-disk-floo
 is checked by the scheduler before taking the FIFO head. The wait reason is
 held in memory only. It is absent from the default and terminal job replies.
 
-Run `cargo test --locked --offline --test m1 disk_floor` on macOS and Linux.
-The fixture requests a floor above the filesystem's reported capacity and
-tests a passing first path and a missing second path. A keyless caller
-that departs while blocked does no work. The fixture creates the missing
-path without another client request and observes the original head running first,
-including while ingress is paused. To check the autonomous retry falsifier,
-replace `self.disk_admission.retry_in()` with `None::<Duration>` in
-`Scheduler::run` in a disposable copy. Then run the same
-`disk_floor_retries_the_fifo_head_without_client_activity_even_while_paused`
-test. It must fail at the bounded filesystem-only observation with
-`disk-blocked head did not wake without a client`.
+| Check | Platform | Evidence |
+| --- | --- | --- |
+| `disk_floor_is_opt_in_and_reports_below_floor_without_granting` | macOS and Linux | A floor above the reported capacity returns a numerical free-byte count and blocks the grant. |
+| `losing_the_configured_volume_does_not_interrupt_an_existing_holder` | macOS and Linux | The existing owner finishes after the volume disappears. The successor stays queued and can be cancelled. |
+| `disk_floor_retries_the_fifo_head_without_client_activity_even_while_paused` | Linux | The original FIFO head runs after the missing path appears, with ingress paused and no client traffic. The departed keyless caller never starts. |
 
-Run `cargo test --locked --offline --test m1 losing_the_configured_volume`
-for the active-owner, missing-volume and cancellation check. Neither fixture
-fills a volume or changes host settings.
+The normal `cargo test --locked` suite covers these integration tests.
+The idle disk fixture runs on Linux, where the first-grant pressure read
+returns no level. On macOS, Critical can independently hold the head after
+the disk recovers. The [controlled mailbox test](../queue-proof/reservations.md#scripted-first-grant-witness)
+checks pressure recovery on both platforms.
+
+On Linux, run `sh design/code-proof/disk-retry-control.sh` after the normal
+suite. In one disposable checkout it removes the queue timeout and requires
+both the disk-only test and the Critical-to-Warning mailbox test to fail
+their named wake assertions. It then checks that allowing Critical or requiring
+Normal fails the first-grant assertions. It restores the original source and
+reruns the FIFO and mailbox tests. The control requires the expected test name
+and exact assertion, so a build error or a zero-test run fails the control.
 
 
 ### Configured Cargo overlap at the real CLI boundary

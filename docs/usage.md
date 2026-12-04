@@ -273,6 +273,29 @@ rechecked after 30 seconds even without client activity. Status requests do
 not force an early check. Accepted jobs can still drain while paused, and
 running jobs continue normally. The check does not reserve space.
 
+### First-grant memory pressure on macOS
+
+In the default serial queue and both overlap modes, an empty slot waits
+when a fresh macOS memory-pressure read returns Critical. Normal, Warning
+and an unavailable or unrecognized reading permit the usual dispatch. Linux
+and other platforms have no pressure hold. Existing reservations and
+second-slot grant or advice use their own checks.
+
+Chill checks the slot and applicable disk floors first. When the head
+passes those checks, Chill reads the kernel pressure level once. The
+existing keyless caller check still runs after the resource reads. This
+decision uses the decoded level at that instant. CPU, paging, earlier
+pressure samples and wall-clock time are outside the decision.
+
+A Critical result keeps the head queued in FIFO order. Chill reuses the
+30-second monotonic queue retry deadline even when no clients are connected.
+The retry checks disk eligibility again and can grant immediately on Warning.
+Status and cancellation remain available during the wait. Keyed status shows
+`first_grant_wait=critical_pressure` and `pressure_checked_at_ms` for the
+held head. The timestamp records the last blocking check in Unix milliseconds.
+It describes the queued decision as of that check. The hold and deadline
+live in memory for the current scheduler run.
+
 ### Experimental opt-in for overlapping Cargo work
 
 The optional `overlap` entry in `admission-policy` adds a resource reserve

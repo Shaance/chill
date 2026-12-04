@@ -1,8 +1,8 @@
 mod admission_preview;
 mod caller;
 mod client;
-mod disk_admission;
 mod execution;
+mod head_admission;
 mod history;
 mod host_memory;
 mod overlap;

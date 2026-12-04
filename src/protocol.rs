@@ -490,6 +490,8 @@ pub enum Reply {
         admission_wait: Option<Box<AdmissionWait>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         overlap_wait: Option<OverlapWait>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        critical_pressure_checked_at_ms: Option<u64>,
     },
     StaleRelease,
     Error(String),
@@ -600,6 +602,29 @@ mod tests {
         frame["Job"]["overlap_wait"] = json!({"reason": "cpu_headroom", "checked_at_ms": 15});
         let reply: Reply = serde_json::from_value(frame.clone()).unwrap();
         assert_eq!(serde_json::to_value(reply).unwrap(), frame);
+    }
+
+    #[test]
+    fn first_grant_pressure_status_preserves_legacy_queued_reply() {
+        #[derive(Deserialize)]
+        enum LegacyReply {
+            Job {
+                status: Status,
+                admission_wait: Option<Box<AdmissionWait>>,
+            },
+        }
+
+        let frame = json!({"Job": {
+            "status": "Queued", "owner": null, "lengths": null, "audit": null,
+            "critical_pressure_checked_at_ms": 31
+        }});
+        let reply: Reply = serde_json::from_value(frame.clone()).unwrap();
+        assert_eq!(serde_json::to_value(reply).unwrap(), frame);
+        let LegacyReply::Job {
+            status,
+            admission_wait,
+        } = serde_json::from_value(frame).unwrap();
+        assert!(matches!(status, Status::Queued) && admission_wait.is_none());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Optional checks of configured filesystems just before claiming the FIFO slot.
+//! Filesystem checks and the FIFO head's shared admission retry deadline.
 use std::{
     collections::HashSet,
     ffi::CString,
@@ -41,16 +41,23 @@ struct VolumeFloor {
 struct Blocked {
     id: String,
     retry_at: Instant,
-    scratch_bytes: u64,
-    wait: AdmissionWait,
+    reason: BlockedBy,
 }
 
-pub struct DiskAdmission {
+enum BlockedBy {
+    Disk {
+        scratch_bytes: u64,
+        wait: AdmissionWait,
+    },
+    CriticalPressure(u64),
+}
+
+pub struct HeadAdmission {
     floors: Vec<VolumeFloor>,
     blocked: Option<Blocked>,
 }
 
-impl DiskAdmission {
+impl HeadAdmission {
     pub fn load(root: &Path) -> io::Result<(Self, Option<overlap::Overlap>)> {
         let policy: Policy = match OpenOptions::new()
             .read(true)
@@ -106,11 +113,28 @@ impl DiskAdmission {
         ))
     }
 
-    pub fn allows(&mut self, id: &str, scratch_bytes: u64) -> bool {
+    pub fn allows_first(&mut self, id: &str, clock: &impl Fn() -> Instant) -> bool {
         if self.blocked.as_ref().is_some_and(|blocked| {
             blocked.id == id
-                && blocked.scratch_bytes == scratch_bytes
-                && Instant::now() < blocked.retry_at
+                && matches!(blocked.reason, BlockedBy::CriticalPressure(_))
+                && clock() < blocked.retry_at
+        }) {
+            return false;
+        }
+        self.allows_disk(id, 0, clock)
+    }
+
+    pub fn allows_disk(
+        &mut self,
+        id: &str,
+        scratch_bytes: u64,
+        clock: &impl Fn() -> Instant,
+    ) -> bool {
+        let now = clock();
+        if self.blocked.as_ref().is_some_and(|blocked| {
+            blocked.id == id
+                && now < blocked.retry_at
+                && matches!(blocked.reason, BlockedBy::Disk { scratch_bytes: bytes, .. } if bytes == scratch_bytes)
         }) {
             return false;
         }
@@ -123,13 +147,15 @@ impl DiskAdmission {
             };
             Some(Blocked {
                 id: id.to_owned(),
-                retry_at: Instant::now() + RETRY,
-                scratch_bytes,
-                wait: AdmissionWait {
-                    path: floor.path.clone(),
-                    floor_bytes: required.unwrap_or(NonZeroU64::MAX),
-                    checked_at_ms: now_ms(),
-                    reason,
+                retry_at: clock() + RETRY,
+                reason: BlockedBy::Disk {
+                    scratch_bytes,
+                    wait: AdmissionWait {
+                        path: floor.path.clone(),
+                        floor_bytes: required.unwrap_or(NonZeroU64::MAX),
+                        checked_at_ms: now_ms(),
+                        reason,
+                    },
                 },
             })
         });
@@ -140,13 +166,32 @@ impl DiskAdmission {
         self.blocked
             .as_ref()
             .filter(|blocked| blocked.id == id)
-            .map(|blocked| &blocked.wait)
+            .and_then(|blocked| match &blocked.reason {
+                BlockedBy::Disk { wait, .. } => Some(wait),
+                BlockedBy::CriticalPressure(_) => None,
+            })
     }
 
-    pub fn retry_in(&self) -> Option<Duration> {
+    pub fn critical_pressure_at(&self, id: &str) -> Option<u64> {
+        let blocked = self.blocked.as_ref().filter(|blocked| blocked.id == id)?;
+        match blocked.reason {
+            BlockedBy::CriticalPressure(checked_at_ms) => Some(checked_at_ms),
+            BlockedBy::Disk { .. } => None,
+        }
+    }
+
+    pub fn hold_for_critical_pressure(&mut self, id: &str, now: Instant) {
+        self.blocked = Some(Blocked {
+            id: id.to_owned(),
+            retry_at: now + RETRY,
+            reason: BlockedBy::CriticalPressure(now_ms()),
+        });
+    }
+
+    pub fn retry_in_at(&self, now: Instant) -> Option<Duration> {
         self.blocked
             .as_ref()
-            .map(|blocked| blocked.retry_at.saturating_duration_since(Instant::now()))
+            .map(|blocked| blocked.retry_at.saturating_duration_since(now))
     }
 
     pub fn clear(&mut self) {
@@ -214,21 +259,27 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let (mut admission, _) = DiskAdmission::load(root.path()).unwrap();
-        assert!(admission.allows("fifo-head", 0));
-        assert!(!admission.allows("fifo-head", u64::MAX - 2));
+        let (mut admission, _) = HeadAdmission::load(root.path()).unwrap();
+        assert!(admission.allows_first("fifo-head", &Instant::now));
+        let started = Instant::now();
+        let finished = started + Duration::from_secs(1);
+        let check_clock = std::cell::Cell::new(started);
+        assert!(
+            !admission.allows_disk("fifo-head", u64::MAX - 2, &|| check_clock.replace(finished))
+        );
+        assert_eq!(admission.retry_in_at(finished), Some(RETRY));
         let wait = admission.wait_for("fifo-head").unwrap();
         assert_eq!(wait.floor_bytes, NonZeroU64::MAX);
         assert!(matches!(
             wait.reason,
             AdmissionWaitReason::BelowFloor { .. }
         ));
-        assert!(admission.allows("fifo-head", 0));
+        assert!(admission.allows_first("fifo-head", &Instant::now));
         assert!(admission.wait_for("fifo-head").is_none());
 
         // Any wrapping addition yields a floor of one here, despite the
         // passing floor-alone control. Require the actual overflow outcome.
-        assert!(!admission.allows("fifo-head", u64::MAX));
+        assert!(!admission.allows_disk("fifo-head", u64::MAX, &Instant::now));
         let wait = admission.wait_for("fifo-head").unwrap();
         assert_eq!(wait.floor_bytes, NonZeroU64::MAX);
         assert!(matches!(wait.reason, AdmissionWaitReason::Unknown));
@@ -253,27 +304,27 @@ mod tests {
         ));
         assert_eq!(path.len(), libc::PATH_MAX as usize - 1);
         write_floors(vec![floor(&path)]);
-        assert!(DiskAdmission::load(root.path()).is_ok());
+        assert!(HeadAdmission::load(root.path()).is_ok());
         path.push('x');
         assert!(path.chars().count() < libc::PATH_MAX as usize);
         write_floors(vec![floor(&path)]);
-        assert!(DiskAdmission::load(root.path()).is_err());
+        assert!(HeadAdmission::load(root.path()).is_err());
 
         let floors = (0..=MAX_VOLUMES)
             .map(|n| floor(&format!("/volume-{n}")))
             .collect::<Vec<_>>();
         write_floors(floors[..MAX_VOLUMES].to_vec());
-        assert!(DiskAdmission::load(root.path()).is_ok());
+        assert!(HeadAdmission::load(root.path()).is_ok());
         write_floors(floors);
-        assert!(DiskAdmission::load(root.path()).is_err());
+        assert!(HeadAdmission::load(root.path()).is_err());
 
         let mut policy = b"{}".to_vec();
         policy.resize(MAX_POLICY_BYTES, b' ');
         fs::write(&file, &policy).unwrap();
-        assert!(DiskAdmission::load(root.path()).is_ok());
+        assert!(HeadAdmission::load(root.path()).is_ok());
         policy.push(b' ');
         fs::write(file, policy).unwrap();
-        assert!(DiskAdmission::load(root.path()).is_err());
+        assert!(HeadAdmission::load(root.path()).is_err());
     }
 
     #[test]
@@ -289,13 +340,13 @@ mod tests {
             r#"{"volume_floor":null}"#,
         ] {
             fs::write(&file, policy).unwrap();
-            assert!(DiskAdmission::load(root.path()).is_err(), "{policy}");
+            assert!(HeadAdmission::load(root.path()).is_err(), "{policy}");
         }
         fs::write(
             file,
             r#"{"volume_floor":[{"path":"/valid-but-may-be-absent","min_free_bytes":1}]}"#,
         )
         .unwrap();
-        assert!(DiskAdmission::load(root.path()).is_ok());
+        assert!(HeadAdmission::load(root.path()).is_ok());
     }
 }

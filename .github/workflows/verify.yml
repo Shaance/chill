@@ -24,8 +24,6 @@ jobs:
       - run: cargo test --locked
       - name: Run Clippy through the just-built Chill CLI
         run: python3 -B design/code-proof/queued_clippy.py target/debug/chill
-      - name: Verify that FIFO disk retry needs its idle timer
-        run: sh design/code-proof/disk-retry-control.sh
       - name: Verify restart recovery through the CLI
         run: |
           cargo build --locked
@@ -90,6 +88,9 @@ jobs:
           python3 -B design/code-proof/release_faults.py target/debug/chill
           python3 -B design/code-proof/launch_windows.py target/debug/chill
           python3 -B design/code-proof/linux_group_progress.py target/debug/chill
+      - name: Verify first-grant pressure and disk retry controls
+        working-directory: .
+        run: sh design/code-proof/disk-retry-control.sh
       - name: Check the paging operand reported for a keyed second-slot observation
         working-directory: .
         run: sh design/code-proof/keyed-advice-control.sh

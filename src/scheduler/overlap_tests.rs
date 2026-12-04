@@ -22,6 +22,10 @@ fn observed(second: u64, level: Level, out_pages: u64) -> Sample {
     }
 }
 
+fn must_not_read_first_pressure() -> Option<Level> {
+    panic!("a first-slot pressure read requires an eligible empty slot");
+}
+
 fn keyed_status(scheduler: &mut Scheduler, id: &str) -> Reply {
     scheduler
         .handle(
@@ -76,14 +80,18 @@ fn holder_refresh_becomes_due_at_the_probe_deadline() {
 
     let must_not_sample = || panic!("no queued work to sample for");
     scheduler
-        .advance_with(|| before_due, must_not_sample)
+        .advance_with(|| before_due, must_not_sample, must_not_read_first_pressure)
         .unwrap();
     assert_eq!(scheduler.holders[&id].next_probe, Some(t0));
 
     // Only the later due check sees the deadline.
     let clock = std::cell::Cell::new(before_due);
     scheduler
-        .advance_with(|| clock.replace(t0), must_not_sample)
+        .advance_with(
+            || clock.replace(t0),
+            must_not_sample,
+            must_not_read_first_pressure,
+        )
         .unwrap();
     assert_eq!(scheduler.holders[&id].next_probe, None);
 }
@@ -165,6 +173,7 @@ fn keyed_observe_reports_the_operands_used_at_the_checked_sample() {
                     memory: sample,
                     cpu: Some(CpuTicks(ticks)),
                 },
+                must_not_read_first_pressure,
             )
             .unwrap();
     }
@@ -235,7 +244,7 @@ fn keyed_observe_reports_the_operands_used_at_the_checked_sample() {
     let must_not_sample = || panic!("no host sample is due");
     let cooldown = start + Duration::from_secs(2);
     scheduler
-        .advance_with(|| cooldown, must_not_sample)
+        .advance_with(|| cooldown, must_not_sample, must_not_read_first_pressure)
         .unwrap();
     assert_eq!(queued_advice(&mut scheduler, &contender), Some(last));
 
@@ -243,7 +252,7 @@ fn keyed_observe_reports_the_operands_used_at_the_checked_sample() {
     scheduler.holders.get_mut(&incumbent).unwrap().offer = Some("offer".into());
     assert!(queued_advice(&mut scheduler, &contender).is_none());
     scheduler
-        .advance_with(|| cooldown, must_not_sample)
+        .advance_with(|| cooldown, must_not_sample, must_not_read_first_pressure)
         .unwrap();
     let mut holder = scheduler.holders.remove(&incumbent).unwrap();
     holder.offer = None;
@@ -289,7 +298,7 @@ fn keyed_observe_reports_the_operands_used_at_the_checked_sample() {
 
     // A separate head survives a holder change and is evaluated again.
     scheduler
-        .advance_with(|| cooldown, must_not_sample)
+        .advance_with(|| cooldown, must_not_sample, must_not_read_first_pressure)
         .unwrap();
     scheduler
         .waiting
@@ -311,14 +320,14 @@ fn keyed_observe_reports_the_operands_used_at_the_checked_sample() {
         }
     );
     scheduler
-        .advance_with(|| cooldown, must_not_sample)
+        .advance_with(|| cooldown, must_not_sample, must_not_read_first_pressure)
         .unwrap();
     assert_eq!(queued_advice(&mut scheduler, &next), Some(prior));
 
     let holder = scheduler.holders.remove(&replacement).unwrap();
     scheduler.holders.insert(incumbent, holder);
     scheduler
-        .advance_with(|| cooldown, must_not_sample)
+        .advance_with(|| cooldown, must_not_sample, must_not_read_first_pressure)
         .unwrap();
     let fresh = queued_advice(&mut scheduler, &next).unwrap();
     assert_eq!(fresh.check, prior.check);
@@ -430,13 +439,17 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
         };
         use OverlapWaitReason::*;
         scheduler.holders.get_mut(&held).unwrap().estimate = None;
-        scheduler.advance_with(|| start, must_not_sample).unwrap();
+        scheduler
+            .advance_with(|| start, must_not_sample, must_not_read_first_pressure)
+            .unwrap();
         assert_eq!(
             wait(&mut scheduler, &blocked).unwrap().reason,
             IncumbentEstimateUnavailable
         );
         scheduler.holders.get_mut(&held).unwrap().estimate = Some(estimate);
-        scheduler.advance_with(|| start, must_not_sample).unwrap();
+        scheduler
+            .advance_with(|| start, must_not_sample, must_not_read_first_pressure)
+            .unwrap();
         assert_eq!(
             wait(&mut scheduler, &blocked).unwrap().reason,
             CandidateUnclassified
@@ -446,7 +459,9 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
         scheduler.overlap_wait.as_mut().unwrap().2.checked_at_ms = 7;
         let blocked_record = root.path().join(format!("{blocked}.json"));
         let original_blocked = fs::read(&blocked_record).unwrap();
-        scheduler.advance_with(|| start, must_not_sample).unwrap();
+        scheduler
+            .advance_with(|| start, must_not_sample, must_not_read_first_pressure)
+            .unwrap();
         assert_eq!(wait(&mut scheduler, &blocked).unwrap().checked_at_ms, 7);
         assert_eq!(fs::read(&blocked_record).unwrap(), original_blocked);
         assert!(wait(&mut scheduler, &head).is_none());
@@ -454,7 +469,9 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
         let holder = scheduler.holders.remove(&held).unwrap();
         scheduler.holders.insert(previous.clone(), holder);
         assert!(wait(&mut scheduler, &blocked).is_none());
-        scheduler.advance_with(|| start, must_not_sample).unwrap();
+        scheduler
+            .advance_with(|| start, must_not_sample, must_not_read_first_pressure)
+            .unwrap();
         let fresh = wait(&mut scheduler, &blocked).unwrap();
         assert_eq!(fresh.reason, CandidateUnclassified);
         assert_ne!(fresh.checked_at_ms, 7);
@@ -487,6 +504,7 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
                         cpu: Some(CpuTicks([100, 10, 0, 0])),
                     }
                 },
+                must_not_read_first_pressure,
             )
             .unwrap();
         assert!(wait(&mut scheduler, &blocked).is_none());
@@ -502,7 +520,9 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
             );
             assert_eq!(after_replacement.reason, HostEvidenceUnavailable);
             assert_eq!(after_replacement.checked_at_ms, 42);
-            scheduler.advance_with(|| start, must_not_sample).unwrap();
+            scheduler
+                .advance_with(|| start, must_not_sample, must_not_read_first_pressure)
+                .unwrap();
             assert_eq!(wait(&mut scheduler, &head).unwrap().checked_at_ms, 42);
         }
 
@@ -520,6 +540,7 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
                         memory: observed(second, level, out_pages),
                         cpu: Some(CpuTicks([idle, active, 0, 0])),
                     },
+                    must_not_read_first_pressure,
                 )
                 .unwrap();
             assert!(queued(scheduler, &tail));
