@@ -1,9 +1,18 @@
 ---
 name: chill
-description: Use Chill to queue a project's build on a shared Mac, inspect why it is waiting, or recover its original output and exit code when another agent takes over.
+description: Use Chill to queue a project's build on a shared Mac, inspect why it is waiting, read recorded pressure incidents, or recover its original output and exit code when another agent takes over.
 ---
 
 # Build with Chill
+
+## Diagnose a wait or a slowdown
+
+Disk floors and incident history are available in builds from current Chill main. The v0.1.0 release supports the serial queue and saved-job rejoin.
+
+- **A build is waiting.** Restore the recorded `cli`, `CHILL_STATE_DIR` and key, then run `"$cli" status --key-file "$key"`. If another job is ahead, use `"$cli" status --recent` to find the head and `"$cli" status ID` for its details. For `admission_wait=below_floor`, report the affected path and how far available space was below the floor at the last check (`floor_bytes - free_bytes`). For `admission_wait=unknown`, report the path and say the free-space reading was unavailable. Chill rechecks a blocked head automatically, even without a connected client. Preserve the queue state and rejoin with `wait` using the original key. The queue owner sets floors on known local volumes before starting the daemon. [Disk floor setup](../../docs/usage.md#set-an-optional-disk-floor)
+- **The Mac slowed down.** Use existing evidence first. If you already have a current Chill executable, set `CHILL_STATE_DIR` to the queue that ran the opt-in monitor and run `"$cli" incident`. It reads retained observations without a running daemon and distinguishes recorded quiet readings from missing or interrupted evidence. If you only have the saved `pressure/monitor.json`, read it directly. Report the readings it contains and mark any gaps as unknown. If neither path yields usable history, tell the user what is missing. Current pressure and workload attribution remain unknown. If asked to start a fresh capture, use a separate trial queue so the shared queue can keep running. [Read incident history](../../docs/usage.md#read-the-local-incident-history) · [Run a monitor trial](../../docs/usage.md#try-the-experimental-macos-pressure-monitor)
+
+- **The owner supplied an overlap profile.** In grant mode, report `overlap_wait` when keyed `status` shows a blocked second slot. In observe mode, report `second_slot_advice`. Even `eligible` leaves the contender queued until the running job settles. Use the owner’s existing policy. [Profile modes](../../docs/usage.md#experimental-opt-in-for-overlapping-cargo-work)
 
 Start in the project's usual build directory and keep its normal arguments and environment. If its build script already accepts a Chill key, pass the attempt's key to it. A script that only calls keyless `chill run` ties a queued request to the caller. For a build that must survive a chat closing, submit the complete foreground workload with a key. Preserve its setup and any resource-owning wrapper. Submit once at the outer entry point. A nested submission to the same queue can leave the outer build waiting for itself.
 
@@ -36,6 +45,6 @@ In a fresh shell, restore the three recorded paths. Export `CHILL_STATE_DIR`. If
 "$cli" wait --key-file "$key"
 ```
 
-Keyed `status` can show why the job is waiting. In this source preview, `admission_wait` reports a disk-floor check and `overlap_wait` reports why the queued head cannot take a second slot in grant mode. In observe mode, report `second_slot_advice` from keyed `status`. Even `eligible` leaves the contender queued until the existing grant settles. Use the reported reason and keep the same queue and key while the job waits. If your wait times out, rejoin the same job. Report the build's actual exit code and relevant output when retained. If capture has expired, `wait` exits 125. Report the recorded outcome from `status`. If asked to cancel, use `"$cli" cancel --key-file "$key"` for that job and check its outcome. [Profile modes](../../docs/usage.md#experimental-opt-in-for-overlapping-cargo-work)
+If your wait times out, rejoin the same job. Report the build's actual exit code and relevant output when retained. If capture has expired, `wait` exits 125. Report the recorded outcome from `status`. If asked to cancel, use `"$cli" cancel --key-file "$key"` for that job and check its outcome.
 
 If Chill reports an unknown launch outcome, preserve the key and show the held request to the queue owner. The “Recover a held slot” section of `docs/usage.md` in the Chill source tree describes the explicit recovery path. A timeout or an unknown outcome alone gives no evidence that the original build stopped.

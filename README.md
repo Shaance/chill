@@ -6,7 +6,7 @@ Chill gives coding agents a shared build queue and lets you choose how hard they
 
 In v0.1.0, jobs on a shared queue run one at a time in submission order. If a chat closes, another agent can rejoin its job with the original key. [Source release](https://github.com/Shaance/chill/releases/tag/v0.1.0)
 
-This source preview still defaults to one active build. The queue owner can set local disk floors and opt in to a second slot for eligible Cargo commands on macOS.
+This source preview still defaults to one active build. It adds local disk floors and recorded pressure history. The queue owner can also opt in to a second slot for eligible Cargo commands on macOS.
 
 ## Give this to your coding agent
 
@@ -23,6 +23,11 @@ For a first run, the agent needs Rust 1.89+, Cargo and a macOS C toolchain. It c
 Before submitting a build, the agent saves the paths to `chill`, the shared queue directory and the job’s key file. Another chat can use them to see why the build is waiting or collect its output and exit code. [Shell example](docs/usage.md#hand-a-build-to-another-chat)
 
 In a Cargo trial, Claude Code queued behind a terminal. Codex rejoined Claude’s build with the original key, then got Cargo exit 101 from its own deliberately broken build.
+
+## Ask the agent what happened
+
+- **“Why is my build waiting?”** Ask the agent to check the original job. The queue owner can set an optional free-space floor on each known local build volume. If a floor blocks the head of the queue, Chill reports the affected path and rechecks it automatically. [Set a disk floor](docs/usage.md#set-an-optional-disk-floor)
+- **“Why did my Mac slow down?”** Ask the agent to read Chill’s recorded pressure history and tell you what it observed. `chill incident` reads the opt-in monitor’s saved history. Current pressure and the cause of a slowdown remain unknown. [Read the incident history](docs/usage.md#read-the-local-incident-history)
 
 ## Try the local queue
 
