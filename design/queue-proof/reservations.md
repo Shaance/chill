@@ -35,7 +35,10 @@ Critical alongside Warning and gates only empty-slot grants. Normal
 (`Healthy` in the model), Warning and missing or stale observations still
 permit first grants. The C=2 safety case checks the new boundary with
 arbitrary observation changes, custody and restart. It reuses the existing
-second-grant and release properties.
+second-grant and release properties. The base model limits Critical capacity
+to one, so this model checks empty-slot exclusion. The capacity-two
+`release_faults.py` drill separately checks that an occupied slot with no
+overlap policy still uses the disk floor and can admit when that floor clears.
 
 `PressureSpec` starts with three queued jobs, a free slot, and Critical. Its
 only stable-policy step from Critical changes the observation to Warning.
@@ -65,7 +68,8 @@ connected inbox. After observing the accepted head held under Critical, it
 switches the injected pressure to Warning. The actor must complete a grant
 turn and the fixture must read that job's durable nonce before disconnecting.
 Only the logical clock and sampled level are scripted. The receive timeout is
-real.
+real. The fixture requires the first idle wait to elapse before the next
+turn. The compiled zero-timeout control fails that assertion.
 
 ```sh
 cargo test --locked --bin chill scheduler::first_grant_tests::first_grant_pressure_wakes_on_mailbox_timeout_at_warning -- --exact

@@ -116,6 +116,7 @@ fn first_grant_pressure_wakes_on_mailbox_timeout_at_warning() {
 
     const PROBE: Duration = Duration::from_secs(3);
     const RECEIVE_WAIT: Duration = Duration::from_millis(20);
+    const EARLY_WAKE: &str = "first-grant actor woke before its idle mailbox timeout";
     let root = tempfile::tempdir().unwrap();
     let mut scheduler = replay(root.path());
     let id = "a".repeat(32);
@@ -142,7 +143,14 @@ fn first_grant_pressure_wakes_on_mailbox_timeout_at_warning() {
             let clock = || now.get();
             let mut retry_at = start;
             let mut held = Some(held);
+            let mut waiting_since: Option<Instant> = None;
             let result = scheduler.run_with(inbox, clock, |scheduler| {
+                if waiting_since
+                    .take()
+                    .is_some_and(|since| since.elapsed() < RECEIVE_WAIT)
+                {
+                    return Err(io::Error::other(EARLY_WAKE));
+                }
                 let level = if warning.load(Ordering::Acquire) {
                     now.set(retry_at);
                     Level::Warning
@@ -162,6 +170,7 @@ fn first_grant_pressure_wakes_on_mailbox_timeout_at_warning() {
                         now.set(retry_at - RECEIVE_WAIT);
                     }
                     let _ = held.send(status(scheduler, id));
+                    waiting_since = Some(Instant::now());
                 } else if scheduler.holders.contains_key(id) {
                     // The completed turn has returned from the durable grant write.
                     let _ = completed.try_send(());
@@ -203,7 +212,9 @@ fn first_grant_pressure_wakes_on_mailbox_timeout_at_warning() {
             && row.nonce.is_some()
             && row.fingerprint == accepted.fingerprint;
         drop(mailbox);
-        assert!(worker.join().unwrap().is_err());
+        let stopped = worker.join().unwrap().unwrap_err();
+        assert!(stopped.to_string() != EARLY_WAKE, "{EARLY_WAKE}");
+        assert_eq!(stopped.to_string(), "listener stopped");
         granted
     });
     assert!(

@@ -50,6 +50,19 @@ run_case drop-pressure-timer "$wake" "$wake_panic" --bin chill
 git apply --reverse "$timer_patch"
 cmp src/scheduler.rs "$scratch/scheduler.original"
 
+python3 - <<'MUTATION'
+from pathlib import Path
+
+path = Path("src/scheduler.rs")
+source = path.read_text()
+original = "inbox.recv_timeout(timeout)"
+if source.count(original) != 1:
+    raise SystemExit("expected exactly one mailbox timeout")
+path.write_text(source.replace(original, "inbox.recv_timeout(timeout.min(Duration::ZERO))"))
+MUTATION
+run_case busy-pressure-poll "$wake" 'first-grant actor woke before its idle mailbox timeout' --bin chill
+cp "$scratch/scheduler.original" src/scheduler.rs
+
 for mutation in bypass normal-only; do
     python3 - "$mutation" <<'PY'
 from pathlib import Path
