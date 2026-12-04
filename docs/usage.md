@@ -217,6 +217,40 @@ If `status` shows `cancellation-pending`, the scheduler has withdrawn the comman
 - Expiration leaves one compact JSON request record per accepted ID. It retains the fingerprint and outcome, with owner, grant identity and release evidence when recorded. Each claimed grant also leaves its claim directory and any published receipt. An exit receipt contains the attempt identity, outcome, start and finish times, per-stream byte counts and capture state, and TERM delivery information when recorded. Expiring the CLI audit does not remove this receipt metadata. The request records preserve deduplication, and the claim directories prevent a second owner from claiming a grant. These artifacts accumulate as distinct IDs and claims accumulate. Their allocated size depends on the filesystem. Raw command, working directory and environment stay in memory. Captured output can include secrets and remains in the owner-private state directory.
 - A failed submission can leave an `acceptance-unknown` record if its directory sync fails. Such a request cannot launch. Restart marks queued records as `abandoned`. A private process owns each granted build and drains its output even if the daemon stops. After restart the daemon rejoins that owner or adopts its exact durable receipt. A grant that cannot be supervised or settled from a receipt stays held as `cannot_verify`. Legacy grants without an owner identity show `launch-unknown`.
 
+### Set an optional disk floor
+
+Create a regular `admission-policy` file in the owner-private
+`CHILL_STATE_DIR` before starting the scheduler. Omit the file or use an empty
+`volume_floor` list for the default serial queue behavior. An invalid policy
+prevents the scheduler from starting and reports an error in the daemon's
+stderr.
+
+```json
+{
+  "volume_floor": [
+    {"path": "/Volumes/Builds/output", "min_free_bytes": 1073741824}
+  ]
+}
+```
+
+Use unique absolute paths on responsive local filesystems and set each floor
+as a positive integer in bytes. Keep the file at or below 64 KiB with at
+most 16 entries. Each path must fit the platform's byte limit. The checks
+run synchronously, so a stalled filesystem call can delay queue actions
+including status and cancellation. If an unmount should hold the queue,
+choose a directory inside the mount. The bare mount point could still
+resolve on its parent filesystem.
+
+Before granting the FIFO head, Chill checks the free space available to
+ordinary users on the filesystem backing each path. A low or unreadable
+path holds the head and its successors. Run `chill status ID` or
+`chill status --key-file PATH` to see `admission_wait=below_floor` or
+`admission_wait=unknown`, the affected path, and the time of the check.
+Chill reports the free-byte count when it has one. A blocked head is
+rechecked after 30 seconds even without client activity. Status requests do
+not force an early check. Accepted jobs can still drain while paused, and
+running jobs continue normally. The check does not reserve space.
+
 ## Inspect recent builds
 
 Run `chill status --recent` for the held job and FIFO queue,

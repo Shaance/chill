@@ -23,6 +23,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      - name: Verify that FIFO disk retry needs its idle timer
+        run: sh design/code-proof/disk-retry-control.sh
       - name: Verify restart recovery through the CLI
         run: |
           cargo build --locked

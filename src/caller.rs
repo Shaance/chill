@@ -55,7 +55,7 @@ impl Caller {
         Ok(Self { pid, exit })
     }
 
-    pub fn departed(self) -> io::Result<bool> {
+    pub fn departed(&self) -> io::Result<bool> {
         // SAFETY: kevent is a C struct whose fields allow zero initialization.
         let mut event: libc::kevent = unsafe { std::mem::zeroed() };
         let timeout = libc::timespec {
@@ -115,7 +115,7 @@ impl Caller {
         })
     }
 
-    pub fn departed(self) -> io::Result<bool> {
+    pub fn departed(&self) -> io::Result<bool> {
         let mut event = libc::pollfd {
             fd: self.exit.as_raw_fd(),
             events: libc::POLLIN,
@@ -144,7 +144,7 @@ impl Caller {
         ))
     }
 
-    pub fn departed(self) -> io::Result<bool> {
+    pub fn departed(&self) -> io::Result<bool> {
         unreachable!("caller handles cannot be created on this platform")
     }
 }

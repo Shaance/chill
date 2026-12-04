@@ -9,6 +9,7 @@ use std::{
 
 use crate::{
     caller::Caller,
+    disk_admission::DiskAdmission,
     execution::{
         attempt_owner::{self, Control},
         now_ms,
@@ -66,11 +67,13 @@ pub struct Scheduler {
     owners: Vec<Child>,
     boot: Option<BootEvidence>,
     history: History,
+    disk_admission: DiskAdmission,
 }
 
 impl Scheduler {
     pub fn replay(storage: Storage, boot: Option<BootEvidence>) -> io::Result<Self> {
         let admission = storage.admission()?;
+        let disk_admission = DiskAdmission::load(storage.root())?;
         let interrupted = storage.release_intent()?;
         if let Some(id) = &interrupted {
             let record = storage
@@ -92,6 +95,7 @@ impl Scheduler {
             cancellation_pending: HashSet::new(),
             owners: Vec::new(),
             history: History::default(),
+            disk_admission,
         };
         let mut held = None;
         for id in scheduler.storage.ids()? {
@@ -173,13 +177,17 @@ impl Scheduler {
     pub fn run(&mut self, inbox: Receiver<Mail>) -> io::Result<()> {
         loop {
             self.advance()?;
-            let message = if !self.owners.is_empty()
+            let mut timeout = self.disk_admission.retry_in();
+            if !self.owners.is_empty()
                 || self
                     .holder
                     .as_ref()
                     .is_some_and(|hold| hold.next_probe.is_some())
             {
-                match inbox.recv_timeout(OWNER_POLL) {
+                timeout = Some(timeout.map_or(OWNER_POLL, |retry| retry.min(OWNER_POLL)));
+            }
+            let message = if let Some(timeout) = timeout {
+                match inbox.recv_timeout(timeout) {
                     Ok(message) => message,
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => {
@@ -646,6 +654,11 @@ impl Scheduler {
                 } else {
                     record.audit
                 },
+                admission_wait: if matches!(status, Status::Queued) {
+                    self.disk_admission.wait_for(id).cloned().map(Box::new)
+                } else {
+                    None
+                },
             },
             output,
         })
@@ -666,23 +679,30 @@ impl Scheduler {
             self.refresh_holder(Control::Status)?;
         }
         if self.holder.is_some() {
+            self.disk_admission.clear();
             return Ok(());
         }
 
-        while let Some(Queued {
-            id,
-            mut record,
-            invocation,
-            caller,
-        }) = self.waiting.pop_front()
-        {
-            let withdrawal = match caller.map(Caller::departed) {
+        while let Some(head) = self.waiting.front() {
+            let disk_allows = self.disk_admission.allows(&head.id);
+            // Check a keyless caller after the filesystem read and before claiming a permit.
+            let withdrawal = match head.caller.as_ref().map(Caller::departed) {
                 None | Some(Ok(false)) => None,
                 Some(Ok(true)) => Some(Phase::OwnerDeparted),
                 Some(Err(error)) => Some(Phase::OwnerUnverified(
                     error.raw_os_error().unwrap_or(libc::EIO),
                 )),
             };
+            if !disk_allows && withdrawal.is_none() {
+                return Ok(());
+            }
+            self.disk_admission.clear();
+            let Queued {
+                id,
+                mut record,
+                invocation,
+                ..
+            } = self.waiting.pop_front().expect("FIFO head just inspected");
             if let Some(phase) = withdrawal {
                 self.finish(id, record, phase)?;
                 continue;
@@ -715,6 +735,7 @@ impl Scheduler {
             }
             break;
         }
+        self.disk_admission.clear();
         Ok(())
     }
 
