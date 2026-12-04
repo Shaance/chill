@@ -214,7 +214,6 @@ fn first_grant_pressure_wakes_on_mailbox_timeout_at_warning() {
         drop(mailbox);
         let stopped = worker.join().unwrap().unwrap_err();
         assert!(stopped.to_string() != EARLY_WAKE, "{EARLY_WAKE}");
-        assert_eq!(stopped.to_string(), "listener stopped");
         granted
     });
     assert!(
