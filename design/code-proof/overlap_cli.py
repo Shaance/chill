@@ -289,7 +289,14 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
             kill_wait(daemon)
             policy["overlap"]["mode"] = "observe"
             (root / "admission-policy").write_text(json.dumps(policy))
-            daemon = subprocess.Popen([binary, "serve"], cwd=root, env={"CHILL_STATE_DIR": str(root)})
+            try:
+                daemon = subprocess.Popen([binary, "serve"], cwd=root, env={"CHILL_STATE_DIR": str(root)})
+            except BaseException:
+                print(
+                    "Replacement scheduler launch unconfirmed; cleanup tracks only the original daemon.",
+                    file=sys.stderr,
+                )
+                raise
 
             def replacement_listens():
                 if daemon.poll() is not None:
