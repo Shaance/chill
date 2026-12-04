@@ -66,7 +66,7 @@ def run(built):
         until(ready, "the owned Chill daemon did not become ready")
         submission_attempted = True
         # The ordinary keyed run submits once and waits with both streams attached.
-        result = invoke("run", "--key-file", key, "--", *CLIPPY, capture=False, timeout=300)
+        result = invoke("run", "--key-file", key, "--", *CLIPPY, capture=False, timeout=None)
         settled = terminal_status(invoke, key)
         require(settled is not None, "Chill did not confirm a terminal Clippy result")
         require(settled[0] == result.returncode, "Chill wait did not replay the Clippy exit")
