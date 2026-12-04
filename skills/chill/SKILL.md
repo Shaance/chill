@@ -1,9 +1,18 @@
 ---
 name: chill
-description: Use Chill to queue a project's build on a shared Mac, inspect why it is waiting, or recover its original output and exit code when another agent takes over.
+description: Use Chill to queue a project's build on a shared Mac, inspect why it is waiting, read recorded pressure incidents, or recover its original output and exit code when another agent takes over.
 ---
 
 # Build with Chill
+
+## Diagnose a wait or a slowdown
+
+Disk floors and incident history are available in builds from current Chill main. The v0.1.0 release supports the serial queue and saved-job rejoin.
+
+- **A build is waiting.** Restore the recorded `cli`, `CHILL_STATE_DIR` and key, then run `"$cli" status --key-file "$key"`. If another job is ahead, use `"$cli" status --recent` to find the head and `"$cli" status ID` for its details. When a configured disk floor holds the head, `admission_wait=below_floor` means space is low and `admission_wait=unknown` means Chill couldn’t get a usable free-space reading. Report the affected path. Chill rechecks a blocked head automatically, even without a connected client. Keep the original key and rejoin with `wait`. The queue owner sets floors on known local volumes before starting the daemon. [Disk floor setup](../../docs/usage.md#set-an-optional-disk-floor)
+- **The Mac slowed down.** First look for a saved `pressure/monitor.json` in the queue directory that ran the opt-in monitor. Read that file directly if you only have the report. With an existing current Chill executable, set `CHILL_STATE_DIR` to that same queue and run `"$cli" incident`. It reads retained observations without a running daemon and distinguishes recorded quiet readings from missing or interrupted evidence. Current pressure and workload attribution remain unknown. If there’s no report, say what evidence is missing. If asked to start a fresh capture, use a separate trial queue so the shared queue can keep running. [Read incident history](../../docs/usage.md#read-the-local-incident-history) · [Run a monitor trial](../../docs/usage.md#try-the-experimental-macos-pressure-monitor)
+
+## Queue a build
 
 Start in the project's usual build directory. If its build script already accepts a Chill key, pass the attempt's key to it. A script that only calls keyless `chill run` ties a queued request to the caller. For a build that must survive a chat closing, submit that script's underlying command with a key. Preserve any setup the script performs. Nesting two submissions to the same one-slot queue can leave the outer build waiting for itself.
 
