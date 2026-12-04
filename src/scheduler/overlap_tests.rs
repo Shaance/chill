@@ -22,6 +22,21 @@ fn observed(second: u64, level: Level, out_pages: u64) -> Sample {
     }
 }
 
+fn keyed_status(scheduler: &mut Scheduler, id: &str) -> Reply {
+    scheduler
+        .handle(
+            Request::Observe {
+                id: id.to_owned(),
+                output: false,
+            },
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .reply
+}
+
 #[test]
 fn keyed_observe_reports_the_operands_used_at_the_checked_sample() {
     use serde_json::json;
@@ -49,6 +64,8 @@ fn keyed_observe_reports_the_operands_used_at_the_checked_sample() {
 
     let incumbent = "a".repeat(32);
     let contender = "b".repeat(32);
+    let next = "c".repeat(32);
+    let replacement = "d".repeat(32);
     let classified = Classified {
         executable: "/unused/cargo".into(),
         estimate: serde_json::from_value(json!({"memory_bytes":1, "scratch_bytes":1})).unwrap(),
@@ -58,21 +75,23 @@ fn keyed_observe_reports_the_operands_used_at_the_checked_sample() {
     holder.state = HolderState::Reported(Status::Running { pid: 1 });
     holder.next_probe = None;
     holder.estimate = Some(classified.estimate);
-    scheduler.holders.insert(incumbent, holder);
-    scheduler
-        .submit_with(
-            contender.clone(),
-            Invocation {
-                cwd: b"/".to_vec(),
-                argv: vec![b"cargo".to_vec(), b"build".to_vec(), b"-j1".to_vec()],
-                env: vec![],
-            },
-            None,
-            None,
-            Some(classified),
-            || panic!("Observe compares host readings only at the second-slot decision"),
-        )
-        .unwrap();
+    scheduler.holders.insert(incumbent.clone(), holder);
+    for id in [&contender, &next] {
+        scheduler
+            .submit_with(
+                id.clone(),
+                Invocation {
+                    cwd: b"/".to_vec(),
+                    argv: vec![b"cargo".to_vec(), b"build".to_vec(), b"-j1".to_vec()],
+                    env: vec![],
+                },
+                None,
+                None,
+                Some(classified.clone()),
+                || panic!("Observe compares host readings only at the second-slot decision"),
+            )
+            .unwrap();
+    }
 
     let stored = root.path().join(format!("{contender}.json"));
     let original = fs::read(&stored).unwrap();
@@ -96,11 +115,7 @@ fn keyed_observe_reports_the_operands_used_at_the_checked_sample() {
             .unwrap();
     }
 
-    let request = Request::Observe {
-        id: contender,
-        output: false,
-    };
-    let reply = scheduler.handle(request, None, None, None).unwrap().reply;
+    let reply = keyed_status(&mut scheduler, &contender);
     assert!(matches!(
         &reply,
         Reply::Job {
@@ -148,6 +163,102 @@ fn keyed_observe_reports_the_operands_used_at_the_checked_sample() {
     let idle_basis_points =
         cpu["idle_ticks"].as_u64().unwrap() * 10_000 / cpu["total_ticks"].as_u64().unwrap();
     assert_eq!(idle_basis_points, 4100);
+
+    let queued_advice = |scheduler: &mut Scheduler, id: &str| {
+        let Reply::Job {
+            status: Status::Queued,
+            audit: Some(audit),
+            overlap_wait: None,
+            ..
+        } = keyed_status(scheduler, id)
+        else {
+            panic!("expected queued Observe status with audit");
+        };
+        audit.second_slot_advice
+    };
+    let last = queued_advice(&mut scheduler, &contender).unwrap();
+    assert!(queued_advice(&mut scheduler, &next).is_none());
+    let must_not_sample = || panic!("no host sample is due");
+    let cooldown = start + Duration::from_secs(2);
+    scheduler.advance_with(cooldown, must_not_sample).unwrap();
+    assert_eq!(queued_advice(&mut scheduler, &contender), Some(last));
+
+    // An offer fences even a holder whose reported status is still Running.
+    scheduler.holders.get_mut(&incumbent).unwrap().offer = Some("offer".into());
+    assert!(queued_advice(&mut scheduler, &contender).is_none());
+    scheduler.advance_with(cooldown, must_not_sample).unwrap();
+    let mut holder = scheduler.holders.remove(&incumbent).unwrap();
+    holder.offer = None;
+    holder.estimate = None;
+    scheduler.holders.insert(replacement.clone(), holder);
+    // Read before advance can compare this head with the replacement holder.
+    assert!(queued_advice(&mut scheduler, &contender).is_none());
+    // Recent reads held rows. Supply the synthetic holder's row without probing its PID.
+    let mut held = scheduler.storage.read(&contender).unwrap().unwrap();
+    held.phase = Phase::Granted;
+    held.nonce = Some([1; 16]);
+    let audit = held.audit.as_mut().unwrap();
+    audit.granted_ms = Some(audit.submitted_ms);
+    scheduler.storage.write(&replacement, &held).unwrap();
+    let recent = scheduler.handle(Request::Recent, None, None, None).unwrap();
+    frame.clear();
+    crate::protocol::send_frame(&mut frame, &recent.reply).unwrap();
+    let recent_wire: serde_json::Value =
+        crate::protocol::read_frame(&mut frame.as_slice()).unwrap();
+    let job = recent_wire["Recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["id"].as_str() == Some(contender.as_str()))
+        .unwrap();
+    assert_eq!(&job["audit"]["second_slot_advice"], advice);
+
+    let cancelled = scheduler.cancel(contender.clone()).unwrap().reply;
+    assert!(matches!(
+        cancelled,
+        Reply::Job {
+            status: Status::Cancelled,
+            ..
+        }
+    ));
+    let cancelled = scheduler.storage.read(&contender).unwrap().unwrap();
+    assert!(matches!(cancelled.phase, Phase::Cancelled));
+    assert_eq!(cancelled.audit.unwrap().second_slot_advice, Some(last));
+    assert!(queued_advice(&mut scheduler, &next).is_none());
+    let head = scheduler.waiting.front().unwrap();
+    assert_eq!(head.id, next);
+    assert!(head.record.audit.unwrap().second_slot_advice.is_none());
+
+    // A separate head survives a holder change and is evaluated again.
+    scheduler.advance_with(cooldown, must_not_sample).unwrap();
+    scheduler
+        .waiting
+        .front_mut()
+        .unwrap()
+        .record
+        .audit
+        .as_mut()
+        .unwrap()
+        .second_slot_advice
+        .as_mut()
+        .unwrap()
+        .checked_at_ms = 7;
+    let prior = queued_advice(&mut scheduler, &next).unwrap();
+    assert_eq!(
+        prior.check,
+        SecondSlotCheck::Deferred {
+            reason: OverlapWaitReason::IncumbentEstimateUnavailable,
+        }
+    );
+    scheduler.advance_with(cooldown, must_not_sample).unwrap();
+    assert_eq!(queued_advice(&mut scheduler, &next), Some(prior));
+
+    let holder = scheduler.holders.remove(&replacement).unwrap();
+    scheduler.holders.insert(incumbent, holder);
+    scheduler.advance_with(cooldown, must_not_sample).unwrap();
+    let fresh = queued_advice(&mut scheduler, &next).unwrap();
+    assert_eq!(fresh.check, prior.check);
+    assert_ne!(fresh.checked_at_ms, prior.checked_at_ms);
 }
 
 #[test]
@@ -232,7 +343,7 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
         held_record.nonce = Some([2; 16]);
         held_record.paired_grant = Some(PairedGrant {
             slot: GrantSlot::Second,
-            peer_id: previous,
+            peer_id: previous.clone(),
             peer_nonce: [1; 16],
         });
         scheduler.storage.write(&held, &held_record).unwrap();
@@ -247,11 +358,8 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
 
         let start = Instant::now();
         let must_not_sample = || panic!("an unclassified pair has no pressure evidence to read");
-        let wait = |scheduler: &Scheduler, id| {
-            let record = scheduler.storage.read(id).unwrap().unwrap();
-            let Reply::Job { overlap_wait, .. } =
-                scheduler.response(id, &record, false).unwrap().reply
-            else {
+        let wait = |scheduler: &mut Scheduler, id: &str| {
+            let Reply::Job { overlap_wait, .. } = keyed_status(scheduler, id) else {
                 panic!("queued head must have a job status");
             };
             overlap_wait
@@ -260,13 +368,13 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
         scheduler.holders.get_mut(&held).unwrap().estimate = None;
         scheduler.advance_with(start, must_not_sample).unwrap();
         assert_eq!(
-            wait(&scheduler, &blocked).unwrap().reason,
+            wait(&mut scheduler, &blocked).unwrap().reason,
             IncumbentEstimateUnavailable
         );
         scheduler.holders.get_mut(&held).unwrap().estimate = Some(estimate);
         scheduler.advance_with(start, must_not_sample).unwrap();
         assert_eq!(
-            wait(&scheduler, &blocked).unwrap().reason,
+            wait(&mut scheduler, &blocked).unwrap().reason,
             CandidateUnclassified
         );
 
@@ -275,18 +383,33 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
         let blocked_record = root.path().join(format!("{blocked}.json"));
         let original_blocked = fs::read(&blocked_record).unwrap();
         scheduler.advance_with(start, must_not_sample).unwrap();
-        assert_eq!(wait(&scheduler, &blocked).unwrap().checked_at_ms, 7);
+        assert_eq!(wait(&mut scheduler, &blocked).unwrap().checked_at_ms, 7);
         assert_eq!(fs::read(&blocked_record).unwrap(), original_blocked);
-        assert!(wait(&scheduler, &head).is_none());
+        assert!(wait(&mut scheduler, &head).is_none());
 
+        let holder = scheduler.holders.remove(&held).unwrap();
+        scheduler.holders.insert(previous.clone(), holder);
+        assert!(wait(&mut scheduler, &blocked).is_none());
+        scheduler.advance_with(start, must_not_sample).unwrap();
+        let fresh = wait(&mut scheduler, &blocked).unwrap();
+        assert_eq!(fresh.reason, CandidateUnclassified);
+        assert_ne!(fresh.checked_at_ms, 7);
         let cancelled = scheduler.cancel(blocked.clone()).unwrap().reply;
-        assert!(matches!(
-            cancelled,
-            Reply::Job {
-                status: Status::Cancelled,
-                ..
-            }
-        ));
+        let Reply::Job {
+            status: Status::Cancelled,
+            overlap_wait: None,
+            audit: Some(audit),
+            ..
+        } = cancelled
+        else {
+            panic!("cancelled Grant denial must have no live wait");
+        };
+        assert!(audit.second_slot_advice.is_none());
+        let record = scheduler.storage.read(&blocked).unwrap().unwrap();
+        assert!(record.audit.unwrap().second_slot_advice.is_none());
+        assert!(wait(&mut scheduler, &head).is_none());
+        let holder = scheduler.holders.remove(&previous).unwrap();
+        scheduler.holders.insert(held.clone(), holder);
         let probes = std::cell::Cell::new(0);
         scheduler
             .advance_with(start, || {
@@ -299,8 +422,8 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
                 }
             })
             .unwrap();
-        assert!(scheduler.overlap_wait_for(&blocked).is_none());
-        let after_replacement = wait(&scheduler, &head).unwrap();
+        assert!(wait(&mut scheduler, &blocked).is_none());
+        let after_replacement = wait(&mut scheduler, &head).unwrap();
         if profile == "interactive" {
             assert_eq!(probes.get(), 0);
             assert_eq!(after_replacement.reason, ReserveBudget);
@@ -313,7 +436,7 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
             assert_eq!(after_replacement.reason, HostEvidenceUnavailable);
             assert_eq!(after_replacement.checked_at_ms, 42);
             scheduler.advance_with(start, must_not_sample).unwrap();
-            assert_eq!(wait(&scheduler, &head).unwrap().checked_at_ms, 42);
+            assert_eq!(wait(&mut scheduler, &head).unwrap().checked_at_ms, 42);
         }
 
         let queued = |scheduler: &Scheduler, id| {
@@ -352,11 +475,11 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
                 expected
             };
             assert_eq!(
-                wait(&scheduler, &head).map(|wait| wait.reason),
+                wait(&mut scheduler, &head).map(|wait| wait.reason),
                 Some(expected),
                 "{profile}, second {second}"
             );
-            assert!(scheduler.overlap_wait_for(&tail).is_none());
+            assert!(wait(&mut scheduler, &tail).is_none());
         }
         at(&mut scheduler, 24, Level::Normal, 102, 2100, 301);
         if profile == "interactive" {
