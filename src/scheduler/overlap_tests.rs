@@ -120,8 +120,10 @@ fn keyed_observe_reports_the_operands_used_at_the_checked_sample() {
     assert_eq!(advice["check"], json!({"decision":"eligible"}));
 
     let paging = &advice["inputs"]["paging"];
+    let unsigned = |key: &str| paging[key].as_u64().unwrap();
     assert_eq!(
-        paging["swap_out_pages"], 11,
+        unsigned("swap_out_pages"),
+        11,
         "keyed swap-out operand at 1019"
     );
     assert_eq!(
@@ -132,7 +134,6 @@ fn keyed_observe_reports_the_operands_used_at_the_checked_sample() {
             "max_swap_in_bytes_per_sec": 20_480, "max_swap_out_bytes_per_sec": 45_056
         })
     );
-    let unsigned = |key: &str| paging[key].as_u64().unwrap();
     let rate = |key| unsigned(key) * unsigned("page_bytes") * 1_000_000 / unsigned("interval_us");
     assert_eq!(
         (rate("swap_in_pages"), rate("swap_out_pages")),

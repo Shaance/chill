@@ -48,8 +48,8 @@ awk -v name="$name" '
     BEGIN { quote = sprintf("%c", 39) }
     index($0, "thread " quote name quote " ") == 1 && index($0, "panicked at ") {
         if (getline > 0 && /failed: keyed swap-out operand at 1019$/ &&
-            getline > 0 && $0 ~ /^[[:space:]]*left: Number\(5\)$/ &&
-            getline > 0 && $0 ~ /^[[:space:]]*right: Number\(11\)$/) found = 1
+            getline > 0 && $0 ~ /^[[:space:]]*left: 5$/ &&
+            getline > 0 && $0 ~ /^[[:space:]]*right: 11$/) found = 1
     }
     END { exit !found }
 ' "$scratch/test.log"
