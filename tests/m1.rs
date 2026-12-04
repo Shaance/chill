@@ -315,6 +315,8 @@ fn configure_disk_floors(fixture: &Fixture, floors: &[(&Path, u64)]) {
     .unwrap();
 }
 
+// Linux has no first-grant memory hold, so the idle wake isolates disk retry.
+#[cfg(target_os = "linux")]
 #[test]
 fn disk_floor_retries_the_fifo_head_without_client_activity_even_while_paused() {
     let mut fixture = Fixture::stopped();
@@ -323,7 +325,6 @@ fn disk_floor_retries_the_fifo_head_without_client_activity_even_while_paused() 
     fs::create_dir(&available).unwrap();
     configure_disk_floors(&fixture, &[(&available, 1), (&volume, 1)]);
     fixture.start();
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let mut caller = fixture
             .command()

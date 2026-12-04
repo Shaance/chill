@@ -234,7 +234,8 @@ fn capture(limit: Duration, with_cpu: bool) -> Resources {
         )
     };
     let start = timebase.map(stamp);
-    let (level, swap) = read_host();
+    let level = read_pressure();
+    let swap = read_swap();
     let cpu = if with_cpu { read_cpu() } else { None };
     let sampled_unix_ms = now_ms();
     let end = timebase.map(stamp);
@@ -284,7 +285,7 @@ fn mach_timebase() -> Result<Timebase, CaptureError> {
 }
 
 #[cfg(target_os = "macos")]
-fn read_host() -> (Option<Level>, Option<SwapCounters>) {
+pub fn read_pressure() -> Option<Level> {
     let mut value: libc::c_int = 0;
     let mut size = std::mem::size_of_val(&value);
     // SAFETY: The kernel receives only the initialized output buffer and its size.
@@ -297,7 +298,7 @@ fn read_host() -> (Option<Level>, Option<SwapCounters>) {
             0,
         )
     };
-    let pressure = if status == 0 && size == std::mem::size_of_val(&value) {
+    if status == 0 && size == std::mem::size_of_val(&value) {
         match value {
             1 => Some(Level::Normal),
             2 => Some(Level::Warning),
@@ -306,8 +307,12 @@ fn read_host() -> (Option<Level>, Option<SwapCounters>) {
         }
     } else {
         None
-    };
-    (pressure, read_swap())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn read_pressure() -> Option<Level> {
+    None
 }
 
 #[cfg(target_os = "macos")]

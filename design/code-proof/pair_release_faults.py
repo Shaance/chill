@@ -121,8 +121,31 @@ def pair_drill(client, injected, root, stage, *, mutant=False):
         stopped.remove(job)
 
     try:
+        disk_probe = root / "fixture-volume"
+        check_disk = stage == "before-release" and not mutant
+        if check_disk:
+            disk_probe.mkdir()
+            (root / "admission-policy").write_text(json.dumps({
+                "volume_floor": [{"path": str(disk_probe), "min_free_bytes": 1}],
+            }))
         daemon = start()
+        critical = root / "fixture-critical"
         for job, label in ((A, "a"), (B, "b")):
+            if job == B:
+                # A's exact owner is already running. This is an occupied-slot
+                # recovery fixture, so first-slot pressure must not block B.
+                critical.touch()
+                if check_disk:
+                    blocked = "f" * 32
+                    disk_probe.rmdir()
+                    cli("submit", "--key", blocked, "--", "/usr/bin/touch", "--", "disk.started")
+                    until(lambda: "admission_wait=unknown" in cli("status", blocked),
+                          "occupied slot did not enforce the missing volume floor")
+                    row = json.loads((root / f"{blocked}.json").read_bytes())
+                    assert row["phase"] == "Queued" and "nonce" not in row
+                    cli("cancel", blocked, contains="cancelled")
+                    assert not (root / "disk.started").exists()
+                    disk_probe.mkdir()
             cli("submit", "--key", job, "--", sys.executable, "-c", WORK, label)
             until(lambda: (root / f"{label}.ready").exists(), f"job {label} did not run")
             grant = json.loads(records[job].read_bytes())
@@ -146,6 +169,7 @@ def pair_drill(client, injected, root, stage, *, mutant=False):
         assert b_grant["paired_grant"] == {
             "slot": "second", "peer_id": A, "peer_nonce": a_grant["nonce"],
         }
+        critical.unlink()
         before_cancel = saved(records[B]) | b_output
         cli("cancel", A, contains="cancel_requested=term signalled")
         until((root / "a.term").exists, "exact live cancel never reached A")

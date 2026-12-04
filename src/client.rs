@@ -177,6 +177,7 @@ pub fn observe(root: &Path, args: &[OsString], waiting: bool) -> io::Result<i32>
             recovery,
             admission_wait,
             overlap_wait,
+            critical_pressure_checked_at_ms,
             ..
         } = reply
         else {
@@ -274,6 +275,9 @@ pub fn observe(root: &Path, args: &[OsString], waiting: bool) -> io::Result<i32>
                 wait.checked_at_ms,
                 wait.reason.retry()
             );
+        }
+        if let Some(at) = critical_pressure_checked_at_ms {
+            print!(" first_grant_wait=critical_pressure pressure_checked_at_ms={at}");
         }
         if let Some(Recovery::Released(release)) = &recovery {
             print!(" {}", describe_release(release));

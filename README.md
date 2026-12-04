@@ -6,7 +6,7 @@ Chill gives coding agents a shared build queue and lets you choose how hard they
 
 In v0.1.0, jobs on a shared queue run one at a time in submission order. If a chat closes, another agent can rejoin its job with the original key. [Source release](https://github.com/Shaance/chill/releases/tag/v0.1.0)
 
-This source preview still defaults to one active build. It adds local disk floors and recorded pressure history. The queue owner can also opt in to a second slot for eligible Cargo commands on macOS.
+The source preview on `main` still defaults to one active build. It adds local disk floors and recorded pressure history. The queue owner can also opt in to a second slot for eligible Cargo commands on macOS. On macOS, a queued first build can still start under Warning, while Critical delays new starts and schedules a retry as running builds continue. [First-grant memory pressure](docs/usage.md#first-grant-memory-pressure-on-macos)
 
 ## Give this to your coding agent
 
