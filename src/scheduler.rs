@@ -1702,7 +1702,7 @@ mod tests {
 
     #[test]
     fn retirement_requires_every_tracked_owner_to_match_its_settled_attempt() {
-        use serde_json::json;
+        use crate::execution::StreamCapture;
         use std::{os::unix::net::UnixListener, process::Command};
 
         let root = tempfile::Builder::new()
@@ -1712,7 +1712,6 @@ mod tests {
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let storage = Storage::lock(root.path()).unwrap();
         storage.write_admission(Admission::Paused).unwrap();
-        let mut scheduler = Scheduler::replay(storage, None).unwrap();
 
         let expected = [
             attempt_owner::Identity {
@@ -1724,37 +1723,106 @@ mod tests {
                 nonce: [2; 16],
             },
         ];
+        for (slot, identity) in expected.iter().enumerate() {
+            storage
+                .write(
+                    &identity.id,
+                    &Record {
+                        fingerprint: "helper-retirement".into(),
+                        owner: None,
+                        phase: Phase::Granted,
+                        audit: None,
+                        boot: None,
+                        release: None,
+                        release_boot: None,
+                        nonce: Some(identity.nonce),
+                        paired_grant: (slot == 1).then(|| PairedGrant {
+                            slot: GrantSlot::Second,
+                            peer_id: expected[0].id.clone(),
+                            peer_nonce: expected[0].nonce,
+                        }),
+                    },
+                )
+                .unwrap();
+        }
+        let mut scheduler = Scheduler::replay(storage, None).unwrap();
+        assert_eq!(scheduler.holders.len(), 2);
         for identity in &expected {
+            let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+            // Retire runs before the next owner sweep. The socket and the
+            // durable records, not the fixture child's exit, drive this test.
+            child.wait().unwrap();
             scheduler.owners.push(OwnerProcess {
-                child: Command::new("/usr/bin/true").spawn().unwrap(),
+                child,
                 identity: attempt_owner::Identity {
                     id: identity.id.clone(),
                     nonce: identity.nonce,
                 },
             });
-            // Keep the entry tracked to test retirement before the next owner sweep.
-            scheduler.owners.last_mut().unwrap().child.wait().unwrap();
         }
 
-        let save_exit = |storage: &Storage, identity: &attempt_owner::Identity, nonce| {
-            let record: Record = serde_json::from_value(json!({
-                "fingerprint": "helper-retirement", "nonce": nonce,
-                "phase": {"Exited": {"outcome": {"Exit": 0}, "truncated": false}},
-            }))
+        let sockets = expected
+            .each_ref()
+            .map(|identity| identity.socket(root.path()));
+        let [first, second] = sockets
+            .each_ref()
+            .map(|socket| UnixListener::bind(socket).unwrap());
+        let save_exit = |identity: &attempt_owner::Identity| {
+            let attempt = root.path().join(&identity.id);
+            fs::create_dir(&attempt).unwrap();
+            let capture = StreamCapture {
+                seen: 0,
+                kept: 0,
+                state: Capture::Complete,
+            };
+            let result = attempt_owner::AttemptResult::Exited {
+                outcome: crate::protocol::Outcome::Exit(0),
+                captures: [capture; 2],
+                started_ms: 1,
+                finished_ms: 2,
+                cancel_requested: None,
+                observed_memory: None,
+            };
+            crate::storage::replace(
+                &File::open(&attempt).unwrap(),
+                &attempt.join("receipt"),
+                &serde_json::to_vec(&(identity, result)).unwrap(),
+            )
             .unwrap();
-            storage.write(&identity.id, &record).unwrap();
         };
-        save_exit(&scheduler.storage, &expected[0], expected[0].nonce);
-        assert!(matches!(scheduler.retire().unwrap().reply, Reply::Error(_)));
-        save_exit(&scheduler.storage, &expected[1], [3; 16]);
+
+        save_exit(&expected[0]);
+        scheduler
+            .refresh_holder(&expected[0].id, Control::Status)
+            .unwrap();
+        drop(first);
+        fs::remove_file(&sockets[0]).unwrap();
+        assert_eq!(
+            scheduler.holders.keys().collect::<Vec<_>>(),
+            [&expected[1].id]
+        );
         assert!(matches!(scheduler.retire().unwrap().reply, Reply::Error(_)));
 
-        save_exit(&scheduler.storage, &expected[1], expected[1].nonce);
-        let socket = expected[1].socket(root.path());
-        let listener = UnixListener::bind(&socket).unwrap();
+        save_exit(&expected[1]);
+        scheduler
+            .refresh_holder(&expected[1].id, Control::Status)
+            .unwrap();
+        assert!(scheduler.holders.is_empty());
         assert!(matches!(scheduler.retire().unwrap().reply, Reply::Error(_)));
-        drop(listener);
-        fs::remove_file(socket).unwrap();
+        drop(second);
+        fs::remove_file(&sockets[1]).unwrap();
+
+        let record_path = root.path().join(format!("{}.json", expected[1].id));
+        let mut settled = scheduler.storage.read(&expected[1].id).unwrap().unwrap();
+        assert!(matches!(settled.phase, Phase::Exited { .. }));
+        fs::remove_file(record_path).unwrap();
+        assert!(matches!(scheduler.retire().unwrap().reply, Reply::Error(_)));
+        settled.nonce = Some([3; 16]);
+        scheduler.storage.write(&expected[1].id, &settled).unwrap();
+        assert!(matches!(scheduler.retire().unwrap().reply, Reply::Error(_)));
+
+        settled.nonce = Some(expected[1].nonce);
+        scheduler.storage.write(&expected[1].id, &settled).unwrap();
         assert!(matches!(
             scheduler.retire().unwrap().reply,
             Reply::Admission(Some(Admission::Retiring))
