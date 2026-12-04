@@ -406,13 +406,13 @@ impl Storage {
 
     pub fn prune_helper_observation(&self, _id: &str, _nonce: Option<[u8; 16]>) {
         #[cfg(any(target_os = "macos", test))]
-        if let Some(nonce) = _nonce {
-            if let Err(error) = unlink_helper_observation(&self.directory, _id, nonce) {
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "chill: could not prune job {_id} helper observation: {error}"
-                );
-            }
+        if let Some(nonce) = _nonce
+            && let Err(error) = unlink_helper_observation(&self.directory, _id, nonce)
+        {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "chill: could not prune job {_id} helper observation: {error}"
+            );
         }
     }
 

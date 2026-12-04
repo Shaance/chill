@@ -1608,7 +1608,7 @@ mod tests {
         assert_eq!(storage.replay_inventory().unwrap().observations, [exact]);
         let stale = [
             "observation.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.00112233445566778899aabbccddeeff",
-            "observation.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.02112233445566778899aabbccddeeff",
+            "observation.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.00112233445566778899aabbccddee00",
         ]
         .map(&write_leaf);
         assert!(unresolved_grant(
