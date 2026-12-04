@@ -67,6 +67,30 @@ record one dry decision when the live queue reports zero held and queued jobs.
 These experimental values are development defaults. An epoch or dry decision
 does not authorize any action.
 
+### Read the local incident history
+
+Run `chill incident` with the daemon's `CHILL_STATE_DIR`. It prints one JSON
+report without starting a daemon or writing to the queue. It distinguishes a
+recorded quiet reading from absent, unavailable, or interrupted evidence.
+Present pressure is reported as unknown. Retained events are historical and
+unauthenticated.
+
+The latest monitor's opening rule and its retained readings explain why an
+episode opened.
+A retained dry decision reports the queue counts and that the observer took no
+action. When the decision details are missing, a retained closing event can
+still tell whether the monitor recorded one. Actions by workload owners remain
+unknown. The next comparable reading follows
+the decision and can precede the episode's close. The report identifies missing
+opening evidence and older episodes that ended without recorded closure. The
+monitor does not track a follow-up tied specifically to closing an episode.
+
+To include one previously collected workload sample, use
+`chill incident --attempt-report "$receipt"`. It reads one regular file of up
+to 512 KiB and reports the sample's CPU and footprint over its own interval.
+The current formats lack a shared boot identity and monotonic interval, so the
+workload is shown separately with correlation unavailable.
+
 ## Opt a project build into the queue
 
 Put `chill` on `PATH` and give the terminal, Claude Code,

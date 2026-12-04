@@ -1,15 +1,23 @@
 use std::{
+    ffi::{CStr, OsString},
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, Read},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    io::{self, Read, Write},
+    mem::MaybeUninit,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use crate::{
     host_memory::Sample,
-    pressure_monitor::{Monitor, QueueCounts},
-    storage::{STAGING_PREFIX, private_dir, random, replace},
+    pressure_monitor::{
+        Monitor, QueueCounts,
+        incident::{history, nominated},
+    },
+    storage::{STAGING_PREFIX, private_dir, random, replace, validate_private_dir},
 };
 
 pub const REPORT_PATH: &str = "pressure/monitor.json";
@@ -65,15 +73,107 @@ fn previous_report(path: &Path) -> Option<Vec<u8>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
         Err(_) => return Some(Vec::new()),
     };
+    Some(read_bounded_report(file))
+}
+
+fn read_bounded_report(file: File) -> Vec<u8> {
     let mut bytes = Vec::new();
     if file.metadata().is_ok_and(|metadata| metadata.is_file())
         && file.take(REPORT_LIMIT + 1).read_to_end(&mut bytes).is_ok()
         && bytes.len() as u64 <= REPORT_LIMIT
     {
-        Some(bytes)
+        bytes
     } else {
-        Some(Vec::new())
+        Vec::new()
     }
+}
+
+fn open_child(directory: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
+    // SAFETY: The parent fd and NUL-terminated name remain valid for the
+    // duration of openat. The read-only flags do not require a mode argument.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | flags,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: A successful openat gives this caller ownership of a new fd.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn incident_history(root: &Path) -> io::Result<Vec<u8>> {
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(root)?;
+    validate_private_dir(&root.metadata()?)?;
+
+    // Keep directory validation and the monitor file read anchored to the
+    // same directory entries, even across a concurrent report replacement.
+    let directory = open_child(&root, c"pressure", libc::O_DIRECTORY)?;
+    validate_private_dir(&directory.metadata()?)?;
+    let name = c"monitor.json";
+    let mut metadata = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: The directory fd and name are valid, and fstatat initializes
+    // the stat structure on success without following a leaf symlink.
+    if unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            metadata.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstatat succeeded and initialized metadata.
+    if unsafe { metadata.assume_init() }.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(crate::invalid("pressure report must be a regular file"));
+    }
+
+    let file = open_child(&directory, name, libc::O_NONBLOCK | libc::O_NOCTTY)?;
+    Ok(read_bounded_report(file))
+}
+
+fn nominated_report(path: &Path) -> io::Result<Vec<u8>> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(crate::invalid("workload report must be a regular file"));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    Ok(read_bounded_report(file))
+}
+
+pub fn incident(root: &Path, args: &[OsString]) -> io::Result<i32> {
+    let attempt = match args {
+        [] => None,
+        [flag, path] if flag == "--attempt-report" => Some(Path::new(path)),
+        _ => {
+            return Err(crate::invalid(
+                "usage: chill incident [--attempt-report FILE]",
+            ));
+        }
+    };
+    let report = match incident_history(root) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => Some(Vec::new()),
+    };
+    let mut view = history(report.as_deref());
+    if let Some(path) = attempt {
+        view["nominated_attempt"] = nominated(nominated_report(path).ok().as_deref());
+    }
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &view)?;
+    writeln!(stdout)?;
+    Ok(0)
 }
 
 fn initialize(root: &Path) -> Result<(PathBuf, File, String), &'static str> {

@@ -47,7 +47,10 @@ pub struct Storage {
 }
 
 pub fn private_dir(root: &Path) -> io::Result<()> {
-    let metadata = fs::metadata(root)?;
+    validate_private_dir(&fs::metadata(root)?)
+}
+
+pub fn validate_private_dir(metadata: &fs::Metadata) -> io::Result<()> {
     // SAFETY: geteuid takes no arguments.
     if !metadata.is_dir()
         || metadata.uid() != unsafe { libc::geteuid() }
