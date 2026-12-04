@@ -21,8 +21,9 @@ jobs:
       - name: Check sleep evidence parser with synthetic records
         run: python3 -B design/code-proof/sleep_wake.py parser
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      - name: Run Clippy through the just-built Chill CLI
+        run: python3 -B design/code-proof/queued_clippy.py target/debug/chill
       - name: Verify that FIFO disk retry needs its idle timer
         run: sh design/code-proof/disk-retry-control.sh
       - name: Verify restart recovery through the CLI
