@@ -1419,6 +1419,8 @@ mod tests {
             }
         });
         let path = root.path().join(format!("{id}.json"));
+        // Keep the lock across cases because parallel tests can briefly inherit it at fork.
+        let mut storage = Storage::lock(root.path()).unwrap();
         for (advice, expected, inputs_recorded) in [
             (
                 r#"{"check":{"decision":"eligible"},"checked_at_ms":11}"#,
@@ -1451,7 +1453,7 @@ mod tests {
                 row.to_string().replace("\"advice-placeholder\"", advice),
             )
             .unwrap();
-            let scheduler = Scheduler::replay(Storage::lock(root.path()).unwrap(), None).unwrap();
+            let scheduler = Scheduler::replay(storage, None).unwrap();
             let record = scheduler.storage.read(&id).unwrap().unwrap();
             assert!(matches!(record.phase, Phase::Cancelled));
             let audit = record.audit.unwrap();
@@ -1467,11 +1469,12 @@ mod tests {
                     .is_some(),
                 inputs_recorded
             );
+            storage = scheduler.storage;
         }
         let mut invalid_core = row;
         invalid_core["phase"] = serde_json::json!("unknown");
         fs::write(path, invalid_core.to_string()).unwrap();
-        assert!(Scheduler::replay(Storage::lock(root.path()).unwrap(), None).is_err());
+        assert!(Scheduler::replay(storage, None).is_err());
     }
 
     #[test]
