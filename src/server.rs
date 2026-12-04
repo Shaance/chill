@@ -283,7 +283,7 @@ mod tests {
         let storage = Storage::lock(root.path()).unwrap();
         assert!(
             storage
-                .ids(|_| {})
+                .ids()
                 .expect("monitor output contaminated the queue job namespace")
                 .is_empty()
         );

@@ -3,6 +3,8 @@ use crate::{
     recovery::BootEvidence,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "macos", test))]
+use std::{ffi::CString, os::fd::AsRawFd};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -14,7 +16,59 @@ const LEGACY_RELEASE_INTENT: &str = "release-intent";
 const RELEASE_INTENTS: &str = "release-intents";
 const ADMISSION: &str = "admission";
 pub const STAGING_PREFIX: &str = ".record-";
-pub const OBSERVATION_PREFIX: &str = "observation.";
+const OBSERVATION_PREFIX: &str = "observation.";
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct ReplayInventory {
+    pub(crate) ids: Vec<String>,
+    pub(crate) observations: Vec<(String, [u8; 16])>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn observation_name(id: &str, nonce: [u8; 16]) -> CString {
+    CString::new(format!(
+        "{OBSERVATION_PREFIX}{id}.{:032x}",
+        u128::from_be_bytes(nonce),
+    ))
+    .expect("validated observation name has no NUL")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_observation_name(name: &str) -> Option<(String, [u8; 16])> {
+    let (id, nonce) = name.strip_prefix(OBSERVATION_PREFIX)?.split_once('.')?;
+    check_id(id).ok()?;
+    if nonce.len() != 32
+        || !nonce
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    Some((
+        id.to_owned(),
+        u128::from_str_radix(nonce, 16).ok()?.to_be_bytes(),
+    ))
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn unlink_helper_observation(
+    directory: &File,
+    id: &str,
+    nonce: [u8; 16],
+) -> io::Result<()> {
+    check_id(id)?;
+    let name = observation_name(id, nonce);
+    // SAFETY: Unlink the exact observation name, without following symlinks or
+    // removing directories. It is safe if its prior writer still has the fd.
+    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::NotFound {
+        return Ok(());
+    }
+    Err(error)
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Record {
@@ -300,7 +354,18 @@ impl Storage {
         replace(&self.directory, path, data)
     }
 
-    pub fn ids(&self, mut observe_name: impl FnMut(&str)) -> io::Result<Vec<String>> {
+    pub(crate) fn ids(&self) -> io::Result<Vec<String>> {
+        self.scan_ids(|_| {})
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn replay_inventory(&self) -> io::Result<ReplayInventory> {
+        let mut observations = Vec::new();
+        let ids = self.scan_ids(|name| observations.extend(parse_observation_name(name)))?;
+        Ok(ReplayInventory { ids, observations })
+    }
+
+    fn scan_ids(&self, mut observe_name: impl FnMut(&str)) -> io::Result<Vec<String>> {
         let mut ids = Vec::new();
         for entry in fs::read_dir(&self.root)? {
             let name = entry?.file_name();
@@ -341,20 +406,13 @@ impl Storage {
 
     pub fn prune_helper_observation(&self, _id: &str, _nonce: Option<[u8; 16]>) {
         #[cfg(any(target_os = "macos", test))]
-        if let Some(nonce) = _nonce {
-            use crate::execution::{attempt_owner::Identity, helper_observation::sidecar};
-            if let Err(error) = sidecar::prune(
-                &self.directory,
-                &Identity {
-                    id: _id.to_owned(),
-                    nonce,
-                },
-            ) {
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "chill: could not prune job {_id} helper observation: {error}"
-                );
-            }
+        if let Some(nonce) = _nonce
+            && let Err(error) = unlink_helper_observation(&self.directory, _id, nonce)
+        {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "chill: could not prune job {_id} helper observation: {error}"
+            );
         }
     }
 

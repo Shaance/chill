@@ -382,7 +382,7 @@ pub fn run() -> io::Result<()> {
         if retained {
             sidecar::publish(descriptor, &identity, &observed);
         } else {
-            let _ = sidecar::prune(&root_fd, &identity);
+            let _ = storage::unlink_helper_observation(&root_fd, &identity.id, identity.nonce);
         }
     }
     Ok(())

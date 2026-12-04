@@ -176,20 +176,18 @@ impl Scheduler {
         let admission = storage.admission()?;
         let (disk_admission, overlap) = DiskAdmission::load(storage.root())?;
         #[cfg(any(target_os = "macos", test))]
-        let mut observations = Vec::new();
-        let records = recovery_records(&storage, |_name| {
-            #[cfg(any(target_os = "macos", test))]
-            observations
-                .extend(crate::execution::helper_observation::sidecar::identity_from_name(_name));
-        })?;
+        let crate::storage::ReplayInventory { ids, observations } = storage.replay_inventory()?;
+        #[cfg(not(any(target_os = "macos", test)))]
+        let ids = storage.ids()?;
+        let records = recovery_records(&storage, ids)?;
         let (legacy, mut interrupted) = interrupted_releases(&storage, &records)?;
         #[cfg(any(target_os = "macos", test))]
-        for identity in observations {
+        for (id, nonce) in observations {
             let retain = records
-                .get(&identity.id)
-                .is_some_and(|record| record.retains_observation(identity.nonce));
+                .get(&id)
+                .is_some_and(|record| record.retains_observation(nonce));
             if !retain {
-                storage.prune_helper_observation(&identity.id, Some(identity.nonce));
+                storage.prune_helper_observation(&id, Some(nonce));
             }
         }
         if let Some(id) = legacy {
@@ -1279,13 +1277,10 @@ fn recorded_grant(record: &Record) -> bool {
 
 // Validate the full image before adopting receipts, repairing commits or starting
 // the listener. Authentic pairs can drain even when current admission capacity is one.
-fn recovery_records(
-    storage: &Storage,
-    observe_name: impl FnMut(&str),
-) -> io::Result<BTreeMap<String, Record>> {
+fn recovery_records(storage: &Storage, ids: Vec<String>) -> io::Result<BTreeMap<String, Record>> {
     let mut records = BTreeMap::new();
     let mut nonces = HashSet::new();
-    for id in storage.ids(observe_name)? {
+    for id in ids {
         let record = storage
             .read(&id)?
             .ok_or_else(|| io::Error::other("missing job record"))?;
@@ -1385,7 +1380,7 @@ fn retirement_blocker(
     storage: &Storage,
     boot: Option<&BootEvidence>,
 ) -> io::Result<Option<String>> {
-    let records = recovery_records(storage, |_| {})?;
+    let records = recovery_records(storage, storage.ids()?)?;
     let (legacy, pending) = interrupted_releases(storage, &records)?;
     for (id, record) in records {
         if matches!(record.phase, Phase::Queued) {
@@ -1441,6 +1436,7 @@ mod overlap_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::observation_name;
     use std::{fs, os::unix::fs::PermissionsExt};
 
     #[test]
@@ -1571,7 +1567,6 @@ mod tests {
 
     #[test]
     fn malformed_observation_names_and_payloads_cannot_change_core_replay() {
-        use crate::execution::helper_observation::sidecar;
         use serde_json::json;
 
         let root = tempfile::tempdir().unwrap();
@@ -1579,7 +1574,7 @@ mod tests {
         let storage = Storage::lock(root.path()).unwrap();
         let identity = attempt_owner::Identity {
             id: "a".repeat(32),
-            nonce: [1; 16],
+            nonce: 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff_u128.to_be_bytes(),
         };
         let mut row =
             json!({"fingerprint": "fixture", "phase": "Granted", "nonce": identity.nonce});
@@ -1593,9 +1588,29 @@ mod tests {
         fs::create_dir(&attempt).unwrap();
         let unknown_name = root.path().join("observation.invalid.json");
         fs::write(&unknown_name, b"malformed optional namespace member").unwrap();
-        let name = sidecar::name(&identity);
-        let exact_name = root.path().join(name.to_str().unwrap());
+        let write_leaf = |name: &str| {
+            let path = root.path().join(name);
+            fs::write(&path, b"malformed observation").unwrap();
+            path
+        };
+        let ignored = [
+            "observation.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.10112233445566778899AABBCCDDEEFF",
+            "observation.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.0011",
+            "observation.gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.00112233445566778899aabbccddeeff",
+        ]
+        .map(&write_leaf);
+        let name = observation_name(&identity.id, identity.nonce);
+        let leaf = "observation.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.00112233445566778899aabbccddeeff";
+        let exact_name = root.path().join(leaf);
         fs::write(&exact_name, b"malformed exact observation").unwrap();
+        assert_eq!(name.to_bytes(), leaf.as_bytes());
+        let exact = (identity.id.clone(), identity.nonce);
+        assert_eq!(storage.replay_inventory().unwrap().observations, [exact]);
+        let stale = [
+            "observation.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.00112233445566778899aabbccddeeff",
+            "observation.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.00112233445566778899aabbccddee00",
+        ]
+        .map(&write_leaf);
         assert!(unresolved_grant(
             &storage.read(&identity.id).unwrap().unwrap()
         ));
@@ -1627,12 +1642,12 @@ mod tests {
         assert_eq!(recovered.nonce, Some(identity.nonce));
         assert_eq!(fs::read_to_string(receipt_path).unwrap(), receipt);
         assert!(exact_name.is_file() && unknown_name.is_file());
+        assert!(ignored.iter().all(|path| path.is_file()));
+        assert!(stale.iter().all(|path| !path.exists()));
     }
 
     #[test]
     fn invalid_release_marker_prevents_optional_observation_cleanup() {
-        use crate::execution::helper_observation::sidecar;
-
         let root = tempfile::tempdir().unwrap();
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let storage = Storage::lock(root.path()).unwrap();
@@ -1640,7 +1655,7 @@ mod tests {
             id: "a".repeat(32),
             nonce: [1; 16],
         };
-        let name = sidecar::name(&identity);
+        let name = observation_name(&identity.id, identity.nonce);
         let path = root.path().join(name.to_str().unwrap());
         fs::write(&path, b"optional orphan").unwrap();
         fs::write(root.path().join("release-intent"), b"malformed").unwrap();
@@ -1667,7 +1682,7 @@ mod tests {
         }))
         .unwrap();
         storage.write(&identity.id, &record).unwrap();
-        let name = sidecar::name(&identity);
+        let name = observation_name(&identity.id, identity.nonce);
         let observation = root.path().join(name.to_str().unwrap());
         // The collision prevents unlink, while expiry still commits.
         fs::create_dir(&observation).unwrap();
