@@ -826,14 +826,15 @@ impl Scheduler {
     }
 
     fn advance(&mut self) -> io::Result<()> {
-        self.advance_with(Instant::now(), host_memory::read_resources)
+        self.advance_with(Instant::now, host_memory::read_resources)
     }
 
     fn advance_with(
         &mut self,
-        now: Instant,
+        clock: impl Fn() -> Instant,
         read_host: impl Fn() -> host_memory::Resources,
     ) -> io::Result<()> {
+        let now = clock();
         self.owners.retain_mut(|child| match child.try_wait() {
             Ok(None) => true,
             Err(error) => error.kind() == io::ErrorKind::Interrupted,
@@ -842,7 +843,7 @@ impl Scheduler {
         let due: Vec<_> = self
             .holders
             .iter()
-            .filter(|(_, hold)| hold.next_probe.is_some_and(|when| when <= Instant::now()))
+            .filter(|(_, hold)| hold.next_probe.is_some_and(|when| when <= clock()))
             .map(|(id, _)| id.clone())
             .collect();
         for id in due {

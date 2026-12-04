@@ -38,6 +38,57 @@ fn keyed_status(scheduler: &mut Scheduler, id: &str) -> Reply {
 }
 
 #[test]
+fn holder_refresh_becomes_due_at_the_probe_deadline() {
+    let root = tempfile::tempdir().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let storage = Storage::lock(root.path()).unwrap();
+    let mut scheduler = Scheduler::replay(storage, None).unwrap();
+    let id = "a".repeat(32);
+    // A visible release clears the probe without contacting an owner.
+    scheduler
+        .storage
+        .write(
+            &id,
+            &Record {
+                fingerprint: "due-refresh-fixture".into(),
+                owner: None,
+                phase: Phase::Granted,
+                audit: None,
+                boot: None,
+                release: Some(Release {
+                    origin: ReleaseOrigin::Operator {
+                        offer: "b".repeat(32),
+                        peer_uid: 0,
+                    },
+                    released_ms: 1,
+                }),
+                release_boot: None,
+                nonce: Some([1; 16]),
+                paired_grant: None,
+            },
+        )
+        .unwrap();
+    let t0 = Instant::now() + Duration::from_secs(3600);
+    let before_due = t0 - Duration::from_nanos(1);
+    let mut holder = Holder::new();
+    holder.next_probe = Some(t0);
+    scheduler.holders.insert(id.clone(), holder);
+
+    let must_not_sample = || panic!("no queued work to sample for");
+    scheduler
+        .advance_with(|| before_due, must_not_sample)
+        .unwrap();
+    assert_eq!(scheduler.holders[&id].next_probe, Some(t0));
+
+    // Only the later due check sees the deadline.
+    let clock = std::cell::Cell::new(before_due);
+    scheduler
+        .advance_with(|| clock.replace(t0), must_not_sample)
+        .unwrap();
+    assert_eq!(scheduler.holders[&id].next_probe, None);
+}
+
+#[test]
 fn keyed_observe_reports_the_operands_used_at_the_checked_sample() {
     use serde_json::json;
 
@@ -108,10 +159,13 @@ fn keyed_observe_reports_the_operands_used_at_the_checked_sample() {
         sample.sampled_unix_ms = stamp;
         sample.swap.as_mut().unwrap().in_pages = swap_in;
         scheduler
-            .advance_with(start + Duration::from_secs(second), || Resources {
-                memory: sample,
-                cpu: Some(CpuTicks(ticks)),
-            })
+            .advance_with(
+                || start + Duration::from_secs(second),
+                || Resources {
+                    memory: sample,
+                    cpu: Some(CpuTicks(ticks)),
+                },
+            )
             .unwrap();
     }
 
@@ -180,13 +234,17 @@ fn keyed_observe_reports_the_operands_used_at_the_checked_sample() {
     assert!(queued_advice(&mut scheduler, &next).is_none());
     let must_not_sample = || panic!("no host sample is due");
     let cooldown = start + Duration::from_secs(2);
-    scheduler.advance_with(cooldown, must_not_sample).unwrap();
+    scheduler
+        .advance_with(|| cooldown, must_not_sample)
+        .unwrap();
     assert_eq!(queued_advice(&mut scheduler, &contender), Some(last));
 
     // An offer fences even a holder whose reported status is still Running.
     scheduler.holders.get_mut(&incumbent).unwrap().offer = Some("offer".into());
     assert!(queued_advice(&mut scheduler, &contender).is_none());
-    scheduler.advance_with(cooldown, must_not_sample).unwrap();
+    scheduler
+        .advance_with(|| cooldown, must_not_sample)
+        .unwrap();
     let mut holder = scheduler.holders.remove(&incumbent).unwrap();
     holder.offer = None;
     holder.estimate = None;
@@ -230,7 +288,9 @@ fn keyed_observe_reports_the_operands_used_at_the_checked_sample() {
     assert!(head.record.audit.unwrap().second_slot_advice.is_none());
 
     // A separate head survives a holder change and is evaluated again.
-    scheduler.advance_with(cooldown, must_not_sample).unwrap();
+    scheduler
+        .advance_with(|| cooldown, must_not_sample)
+        .unwrap();
     scheduler
         .waiting
         .front_mut()
@@ -250,12 +310,16 @@ fn keyed_observe_reports_the_operands_used_at_the_checked_sample() {
             reason: OverlapWaitReason::IncumbentEstimateUnavailable,
         }
     );
-    scheduler.advance_with(cooldown, must_not_sample).unwrap();
+    scheduler
+        .advance_with(|| cooldown, must_not_sample)
+        .unwrap();
     assert_eq!(queued_advice(&mut scheduler, &next), Some(prior));
 
     let holder = scheduler.holders.remove(&replacement).unwrap();
     scheduler.holders.insert(incumbent, holder);
-    scheduler.advance_with(cooldown, must_not_sample).unwrap();
+    scheduler
+        .advance_with(|| cooldown, must_not_sample)
+        .unwrap();
     let fresh = queued_advice(&mut scheduler, &next).unwrap();
     assert_eq!(fresh.check, prior.check);
     assert_ne!(fresh.checked_at_ms, prior.checked_at_ms);
@@ -366,13 +430,13 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
         };
         use OverlapWaitReason::*;
         scheduler.holders.get_mut(&held).unwrap().estimate = None;
-        scheduler.advance_with(start, must_not_sample).unwrap();
+        scheduler.advance_with(|| start, must_not_sample).unwrap();
         assert_eq!(
             wait(&mut scheduler, &blocked).unwrap().reason,
             IncumbentEstimateUnavailable
         );
         scheduler.holders.get_mut(&held).unwrap().estimate = Some(estimate);
-        scheduler.advance_with(start, must_not_sample).unwrap();
+        scheduler.advance_with(|| start, must_not_sample).unwrap();
         assert_eq!(
             wait(&mut scheduler, &blocked).unwrap().reason,
             CandidateUnclassified
@@ -382,7 +446,7 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
         scheduler.overlap_wait.as_mut().unwrap().2.checked_at_ms = 7;
         let blocked_record = root.path().join(format!("{blocked}.json"));
         let original_blocked = fs::read(&blocked_record).unwrap();
-        scheduler.advance_with(start, must_not_sample).unwrap();
+        scheduler.advance_with(|| start, must_not_sample).unwrap();
         assert_eq!(wait(&mut scheduler, &blocked).unwrap().checked_at_ms, 7);
         assert_eq!(fs::read(&blocked_record).unwrap(), original_blocked);
         assert!(wait(&mut scheduler, &head).is_none());
@@ -390,7 +454,7 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
         let holder = scheduler.holders.remove(&held).unwrap();
         scheduler.holders.insert(previous.clone(), holder);
         assert!(wait(&mut scheduler, &blocked).is_none());
-        scheduler.advance_with(start, must_not_sample).unwrap();
+        scheduler.advance_with(|| start, must_not_sample).unwrap();
         let fresh = wait(&mut scheduler, &blocked).unwrap();
         assert_eq!(fresh.reason, CandidateUnclassified);
         assert_ne!(fresh.checked_at_ms, 7);
@@ -412,15 +476,18 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
         scheduler.holders.insert(held.clone(), holder);
         let probes = std::cell::Cell::new(0);
         scheduler
-            .advance_with(start, || {
-                probes.set(probes.get() + 1);
-                let mut memory = observed(1, Level::Normal, 100);
-                memory.sampled_unix_ms = 42;
-                Resources {
-                    memory,
-                    cpu: Some(CpuTicks([100, 10, 0, 0])),
-                }
-            })
+            .advance_with(
+                || start,
+                || {
+                    probes.set(probes.get() + 1);
+                    let mut memory = observed(1, Level::Normal, 100);
+                    memory.sampled_unix_ms = 42;
+                    Resources {
+                        memory,
+                        cpu: Some(CpuTicks([100, 10, 0, 0])),
+                    }
+                },
+            )
             .unwrap();
         assert!(wait(&mut scheduler, &blocked).is_none());
         let after_replacement = wait(&mut scheduler, &head).unwrap();
@@ -435,7 +502,7 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
             );
             assert_eq!(after_replacement.reason, HostEvidenceUnavailable);
             assert_eq!(after_replacement.checked_at_ms, 42);
-            scheduler.advance_with(start, must_not_sample).unwrap();
+            scheduler.advance_with(|| start, must_not_sample).unwrap();
             assert_eq!(wait(&mut scheduler, &head).unwrap().checked_at_ms, 42);
         }
 
@@ -447,10 +514,13 @@ fn fresh_fitting_evidence_grants_the_fifo_head_beside_the_remaining_owner() {
         };
         let at = |scheduler: &mut Scheduler, second, level, out_pages, idle, active| {
             scheduler
-                .advance_with(start + Duration::from_secs(second), || Resources {
-                    memory: observed(second, level, out_pages),
-                    cpu: Some(CpuTicks([idle, active, 0, 0])),
-                })
+                .advance_with(
+                    || start + Duration::from_secs(second),
+                    || Resources {
+                        memory: observed(second, level, out_pages),
+                        cpu: Some(CpuTicks([idle, active, 0, 0])),
+                    },
+                )
                 .unwrap();
             assert!(queued(scheduler, &tail));
             assert_eq!(fs::read(&held_path).unwrap(), original_held);
