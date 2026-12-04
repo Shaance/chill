@@ -7,9 +7,7 @@ pub mod sidecar;
 
 #[cfg(target_os = "macos")]
 #[path = "helper_observation/darwin.rs"]
-mod darwin;
-#[cfg(target_os = "macos")]
-pub use darwin::{Liveness, Sampler, recheck};
+pub(crate) mod darwin;
 
 pub const MAX_HELPERS: usize = 64;
 // Fits a compact record of 64 maximum-width identities plus its boot evidence.

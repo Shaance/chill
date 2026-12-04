@@ -52,7 +52,11 @@ mod macos {
     use crate::{
         execution::{
             attempt_owner::Identity,
-            helper_observation::{BirthIdentity, Liveness, recheck, sidecar},
+            helper_observation::{
+                BirthIdentity,
+                darwin::{Liveness, recheck},
+                sidecar,
+            },
         },
         protocol::Phase,
         recovery::BootEvidence,

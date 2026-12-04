@@ -18,7 +18,7 @@ use std::{
 };
 
 #[cfg(target_os = "macos")]
-use super::helper_observation::{Sampler, sidecar};
+use super::helper_observation::{darwin::Sampler, sidecar};
 use super::{Running, SpawnError, StreamCapture, require_waitable_children};
 use crate::{
     invalid,
