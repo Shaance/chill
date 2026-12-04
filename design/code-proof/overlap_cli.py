@@ -400,7 +400,26 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
             assert "second_slot_advice=" not in queued, "Observe advised while both original grants were held"
             ungranted(D, "Queued")
 
-        open_gate(first_job)
+        finishing_checked_at = None
+        if observe and deferred == "paging":
+            receipt = root / first_job / "receipt"
+            try:
+                # Keep the real owner in finishing until its advice is observed.
+                receipt.mkdir()
+                open_gate(first_job)
+                until(lambda: " saving-result " in status(first_job),
+                      "incumbent did not enter the finishing window", 8)
+                until(lambda: expected_decision("holder_not_running"),
+                      "Observe did not reevaluate beside the finishing incumbent", 8)
+                finishing_checked_at = int(reading.split("advice_checked_at_ms=", 1)[1].split()[0])
+                held = record(first_job)
+                assert receipt.is_dir() and held["phase"] == "Granted" and held["nonce"] == first["nonce"]
+                ungranted(second_job, "Queued")
+            finally:
+                if receipt.is_dir():
+                    receipt.rmdir()
+        else:
+            open_gate(first_job)
         if restart_observe:
             result(first_job, first)
             assert record(first_job)["nonce"] == first["nonce"]
@@ -433,10 +452,24 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
             require_incumbent_exit_at_start(snapshot, grant["nonce"], {"Exit": jobs[incumbent][1]})
         if observe:
             retained = status(second_job)
+            audit = record(second_job)["audit"].get("second_slot_advice")
+            evidence = (retained, audit)
+            assert audit is not None, evidence
+            check = audit["check"]
+            saved_decision = check.get("reason", check["decision"])
+            fields = dict(field.split("=", 1) for field in retained.split() if "=" in field)
             expected_retained = "eligible" if deferred == "paging" else deferred
-            assert f"second_slot_advice={expected_retained}" in retained
-            audit = record(second_job)["audit"]["second_slot_advice"]
-            assert f"advice_checked_at_ms={audit['checked_at_ms']}" in retained
+            if check == {"decision": "deferred", "reason": "holder_not_running"}:
+                # Settling the owner may replace the earlier measured decision.
+                expected_retained = "holder_not_running"
+                assert audit["inputs"] == {} and "pressure" not in audit, evidence
+                assert "advice_pressure" not in fields, evidence
+                assert fields.get("advice_paging") == fields.get("advice_cpu") == "not_compared", evidence
+            if finishing_checked_at is not None:
+                assert saved_decision == "holder_not_running", evidence
+                assert audit["checked_at_ms"] == finishing_checked_at, evidence
+            assert fields.get("second_slot_advice") == saved_decision == expected_retained, evidence
+            assert fields.get("advice_checked_at_ms") == str(audit["checked_at_ms"]), evidence
             if expected_retained == "eligible":
                 require_compared_inputs(retained, min_idle)
         until(lambda: not list(root.glob("o-*")), "terminal attempt owner socket retained", 8)
