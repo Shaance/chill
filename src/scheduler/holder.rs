@@ -2,26 +2,27 @@ use std::{io, time::Instant};
 
 use crate::{
     execution::attempt_owner::{AttemptResult, Control, ControlReply, Identity, Startup},
+    overlap::Estimate,
     protocol::{Capture, Phase, Status},
     storage::{Record, Storage},
 };
 
 pub(super) struct Holder {
-    pub id: String,
     pub state: HolderState,
     pub offer: Option<String>,
     pub next_probe: Option<Instant>,
     pub startup: Option<Startup>,
+    pub estimate: Option<Estimate>,
 }
 
 impl Holder {
-    pub fn new(id: String) -> Self {
+    pub fn new() -> Self {
         Self {
-            id,
             state: HolderState::Reported(Status::OwnerPending),
             offer: None,
             next_probe: Some(Instant::now()),
             startup: None,
+            estimate: None,
         }
     }
 }
@@ -117,9 +118,11 @@ pub(super) fn apply_receipt(record: &mut Record, result: AttemptResult, mut fini
             started_ms,
             finished_ms,
             cancel_requested,
+            observed_memory,
         } => {
             if let Some(audit) = &mut record.audit {
                 audit.started_ms = Some(started_ms);
+                audit.observed_memory = observed_memory;
             }
             finished = finished_ms;
             let capture = stdout.state.max(stderr.state);

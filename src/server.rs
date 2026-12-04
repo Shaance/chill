@@ -19,6 +19,7 @@ use crate::{
     caller::Caller,
     execution::require_waitable_children,
     host_memory::{self, Sample},
+    overlap::Classifier,
     pressure_monitor::{INTERVAL_MS, QueueCounts},
     pressure_report,
     protocol::{Reply, Request, Status, peer_credentials, read_frame, send_frame},
@@ -35,6 +36,7 @@ pub fn serve(root: &Path, pressure_enabled: bool) -> io::Result<()> {
     let storage = Storage::lock(&root)?;
     let boot = storage.boot_evidence();
     let mut scheduler = Scheduler::replay(storage, boot)?;
+    let classifier = scheduler.classifier().map(Arc::new);
     let socket = root.join(SOCKET);
     match fs::symlink_metadata(&socket) {
         Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(&socket)?,
@@ -51,18 +53,17 @@ pub fn serve(root: &Path, pressure_enabled: bool) -> io::Result<()> {
     let sender = Arc::new(sender);
     let pressure_sender = Arc::downgrade(&sender);
     start_ingress(
-        || thread::Builder::new().spawn(move || listen(listener, sender)),
+        || thread::Builder::new().spawn(move || listen(listener, sender, classifier)),
         || {
             if !pressure_enabled {
                 return Ok(());
             }
             let interval = Duration::from_millis(INTERVAL_MS);
-            let readings = iter::once_with(move || host_memory::read(interval)).chain(
-                iter::from_fn(move || {
+            let readings = iter::once_with(move || host_memory::read(host_memory::CAPTURE_LIMIT))
+                .chain(iter::from_fn(move || {
                     thread::sleep(interval);
-                    Some(host_memory::read(interval))
-                }),
-            );
+                    Some(host_memory::read(host_memory::CAPTURE_LIMIT))
+                }));
             start_pressure(&root, pressure_sender, readings).map(drop)
         },
         io::stderr().lock(),
@@ -99,7 +100,7 @@ fn start_pressure(
             let (reply, receiver) = mpsc::channel();
             sender
                 .upgrade()?
-                .send((Request::Active, None, None, reply))
+                .send((Request::Active, None, None, None, reply))
                 .ok()?;
             let Reply::Active(jobs) = receiver.recv_timeout(Duration::from_secs(1)).ok()?.reply
             else {
@@ -117,7 +118,7 @@ fn start_pressure(
     })
 }
 
-fn listen(listener: UnixListener, sender: Arc<Sender<Mail>>) {
+fn listen(listener: UnixListener, sender: Arc<Sender<Mail>>, classifier: Option<Arc<Classifier>>) {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     for stream in listener.incoming() {
         let stream = match stream {
@@ -131,8 +132,9 @@ fn listen(listener: UnixListener, sender: Arc<Sender<Mail>>) {
         workers.retain(|worker| !worker.is_finished());
         if workers.len() < 32 {
             let sender = sender.as_ref().clone();
+            let classifier = classifier.clone();
             if let Ok(worker) = thread::Builder::new().spawn(move || {
-                let _ = exchange(stream, sender);
+                let _ = exchange(stream, sender, classifier.as_deref());
             }) {
                 workers.push(worker);
             }
@@ -140,7 +142,11 @@ fn listen(listener: UnixListener, sender: Arc<Sender<Mail>>) {
     }
 }
 
-fn exchange(stream: UnixStream, scheduler: Sender<Mail>) -> io::Result<()> {
+fn exchange(
+    stream: UnixStream,
+    scheduler: Sender<Mail>,
+    classifier: Option<&Classifier>,
+) -> io::Result<()> {
     let (uid, pid) = peer_credentials(&stream)?;
     // SAFETY: geteuid takes no arguments.
     if uid.is_some() && uid != Some(unsafe { libc::geteuid() }) {
@@ -152,7 +158,7 @@ fn exchange(stream: UnixStream, scheduler: Sender<Mail>) -> io::Result<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     let mut reader = BufReader::new(stream);
-    let request = read_frame(&mut reader)?;
+    let mut request = read_frame(&mut reader)?;
     let caller = if matches!(request, Request::Run { .. }) {
         match Caller::attach(&mut reader, pid) {
             Ok(caller) => Some(caller),
@@ -168,9 +174,19 @@ fn exchange(stream: UnixStream, scheduler: Sender<Mail>) -> io::Result<()> {
     } else {
         None
     };
+    let classified = match (classifier, &mut request) {
+        (
+            Some(classifier),
+            Request::Submit { invocation, .. } | Request::Run { invocation, .. },
+        ) => invocation
+            .validate()
+            .ok()
+            .and_then(|()| classifier.classify(invocation)),
+        _ => None,
+    };
     let (reply, receiver) = mpsc::channel();
     scheduler
-        .send((request, uid, caller, reply))
+        .send((request, uid, caller, classified, reply))
         .map_err(io::Error::other)?;
     let response = receiver.recv().map_err(io::Error::other)?;
     let mut stream = reader.into_inner();
@@ -232,7 +248,7 @@ mod tests {
         let ingress = start_ingress(
             || {
                 take_slot()?;
-                thread::Builder::new().spawn(move || exchange(server, sender).unwrap())
+                thread::Builder::new().spawn(move || exchange(server, sender, None).unwrap())
             },
             take_slot,
             &mut diagnostics,
@@ -361,6 +377,7 @@ mod tests {
                     release: None,
                     release_boot: None,
                     nonce: Some(identity.nonce),
+                    paired_grant: None,
                 },
             )
             .unwrap();
@@ -372,7 +389,9 @@ mod tests {
             let (reply, response) = mpsc::channel();
             // SAFETY: geteuid takes no arguments.
             let uid = unsafe { libc::geteuid() };
-            sender.send((request, Some(uid), None, reply)).unwrap();
+            sender
+                .send((request, Some(uid), None, None, reply))
+                .unwrap();
             response.recv_timeout(Duration::from_secs(2)).unwrap().reply
         };
         // Submit after replay. A replayed queued record would be abandoned.

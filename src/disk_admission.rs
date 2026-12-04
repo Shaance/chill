@@ -15,6 +15,7 @@ use serde::Deserialize;
 
 use crate::{
     execution::now_ms,
+    overlap,
     protocol::{AdmissionWait, AdmissionWaitReason},
 };
 
@@ -27,6 +28,7 @@ const MAX_VOLUMES: usize = 16;
 struct Policy {
     #[serde(default)]
     volume_floor: Vec<VolumeFloor>,
+    overlap: Option<overlap::Policy>,
 }
 
 #[derive(Deserialize)]
@@ -39,16 +41,17 @@ struct VolumeFloor {
 struct Blocked {
     id: String,
     retry_at: Instant,
+    scratch_bytes: u64,
     wait: AdmissionWait,
 }
 
 pub struct DiskAdmission {
-    policy: Policy,
+    floors: Vec<VolumeFloor>,
     blocked: Option<Blocked>,
 }
 
 impl DiskAdmission {
-    pub fn load(root: &Path) -> io::Result<Self> {
+    pub fn load(root: &Path) -> io::Result<(Self, Option<overlap::Overlap>)> {
         let policy: Policy = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -86,32 +89,45 @@ impl DiskAdmission {
                 ));
             }
         }
-        Ok(Self {
-            policy,
-            blocked: None,
-        })
+        if let Some(overlap) = &policy.overlap {
+            overlap.validate()?;
+            if policy.volume_floor.is_empty() {
+                return Err(crate::invalid(
+                    "overlap requires at least one local volume floor",
+                ));
+            }
+        }
+        Ok((
+            Self {
+                floors: policy.volume_floor,
+                blocked: None,
+            },
+            policy.overlap.map(overlap::Overlap::new),
+        ))
     }
 
-    pub fn allows(&mut self, id: &str) -> bool {
-        if self
-            .blocked
-            .as_ref()
-            .is_some_and(|blocked| blocked.id == id && Instant::now() < blocked.retry_at)
-        {
+    pub fn allows(&mut self, id: &str, scratch_bytes: u64) -> bool {
+        if self.blocked.as_ref().is_some_and(|blocked| {
+            blocked.id == id
+                && blocked.scratch_bytes == scratch_bytes
+                && Instant::now() < blocked.retry_at
+        }) {
             return false;
         }
-        self.blocked = self.policy.volume_floor.iter().find_map(|floor| {
-            let reason = match available_bytes(&floor.path) {
-                Some(free_bytes) if free_bytes >= floor.min_free_bytes.get() => return None,
-                Some(free_bytes) => AdmissionWaitReason::BelowFloor { free_bytes },
+        self.blocked = self.floors.iter().find_map(|floor| {
+            let required = floor.min_free_bytes.checked_add(scratch_bytes);
+            let reason = match required.zip(available_bytes(&floor.path)) {
+                Some((required, free_bytes)) if free_bytes >= required.get() => return None,
+                Some((_, free_bytes)) => AdmissionWaitReason::BelowFloor { free_bytes },
                 None => AdmissionWaitReason::Unknown,
             };
             Some(Blocked {
                 id: id.to_owned(),
                 retry_at: Instant::now() + RETRY,
+                scratch_bytes,
                 wait: AdmissionWait {
                     path: floor.path.clone(),
-                    floor_bytes: floor.min_free_bytes,
+                    floor_bytes: required.unwrap_or(NonZeroU64::MAX),
                     checked_at_ms: now_ms(),
                     reason,
                 },
@@ -185,6 +201,37 @@ mod tests {
             bytes_from_blocks(u128::from(u64::MAX), u128::from(u64::MAX), 2),
             None
         );
+    }
+
+    #[test]
+    fn overlap_scratch_is_added_to_the_floor_without_delaying_serial_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("admission-policy"),
+            serde_json::json!({
+                "volume_floor": [{"path": root.path(), "min_free_bytes": 2}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (mut admission, _) = DiskAdmission::load(root.path()).unwrap();
+        assert!(admission.allows("fifo-head", 0));
+        assert!(!admission.allows("fifo-head", u64::MAX - 2));
+        let wait = admission.wait_for("fifo-head").unwrap();
+        assert_eq!(wait.floor_bytes, NonZeroU64::MAX);
+        assert!(matches!(
+            wait.reason,
+            AdmissionWaitReason::BelowFloor { .. }
+        ));
+        assert!(admission.allows("fifo-head", 0));
+        assert!(admission.wait_for("fifo-head").is_none());
+
+        // Any wrapping addition yields a floor of one here, despite the
+        // passing floor-alone control. Require the actual overflow outcome.
+        assert!(!admission.allows("fifo-head", u64::MAX));
+        let wait = admission.wait_for("fifo-head").unwrap();
+        assert_eq!(wait.floor_bytes, NonZeroU64::MAX);
+        assert!(matches!(wait.reason, AdmissionWaitReason::Unknown));
     }
 
     #[test]

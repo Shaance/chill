@@ -94,6 +94,8 @@ def probe(binary):
             if not restart:
                 phase["cancel_requested"] = "term"
                 del record["audit"]
+                # The synthetic legacy row represents a separate launch.
+                record["nonce"][-1] ^= 1
                 (root / f"{LEGACY}.json").write_text(json.dumps(record))
     print("Darwin zombie-only group query: EPERM; live and terminal retries exit 125, durable leader exit 23")
 

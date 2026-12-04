@@ -81,3 +81,7 @@ TLA2TOOLS="$PWD/tla2tools.jar" sh check.sh
 The runner checks all eight configurations with one worker. It prints each count, shows the relevant TLC transcript on unexpected results, and deletes its temporary workspace on exit. TLC 2.19 uses a local Java RMI listening socket even with one worker. Run it where local socket creation is permitted.
 
 The recorded reports and Mermaid diagrams cover [stable safety](results/safety.md) ([diagram](results/safety.mmd)), [release on disconnect](results/disconnect-mutant.md) ([diagram](results/disconnect-mutant.mmd)), and [release on restart](results/restart-mutant.md) ([diagram](results/restart-mutant.mmd)). To regenerate the stable chart, run `statechart QueueRecovery.tla --config safety.cfg --view view.mjs --out "$(mktemp -d)/safety"`. Use the corresponding configuration and a fresh output directory for each mutant. Statechart exits 1 for those invariant failures. The charts group transitions that leave the displayed state unchanged.
+
+## Adaptive reservations
+
+The [bounded reservation model](reservations.md) extends this recovery model to capacities of one and two, with a direct check against the original single-slot behavior.

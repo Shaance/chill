@@ -210,6 +210,70 @@ pub enum Status {
     Abandoned,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pressure {
+    Normal,
+    Warning,
+    Critical,
+    Unavailable,
+}
+
+impl Pressure {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Warning => "warning",
+            Self::Critical => "critical",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Paging {
+    Unavailable,
+    NoBaseline,
+    Stale,
+    Rollback,
+    Observed {
+        window_start_mono_us: u64,
+        window_us: u64,
+        swap_in_pages: u64,
+        swap_out_pages: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewVerdict {
+    NotApplicable,
+    Defer,
+    InsufficientEvidence,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkloadMemory {
+    Unknown,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct AdmissionPreview {
+    pub pressure: Pressure,
+    pub paging: Paging,
+    pub verdict: PreviewVerdict,
+    pub workload_memory: WorkloadMemory,
+    pub sample_mono_us: Option<u64>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ObservedMemory {
+    DarwinWait4LeaderMaxRss { bytes: NonZeroU64 },
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Audit {
     pub slot_occupied: bool,
@@ -217,6 +281,35 @@ pub struct Audit {
     pub granted_ms: Option<u64>,
     pub started_ms: Option<u64>,
     pub finished_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_preview: Option<AdmissionPreview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_memory: Option<ObservedMemory>,
+    #[serde(
+        default,
+        deserialize_with = "optional_diagnostic",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub second_slot_advice: Option<SecondSlotAdvice>,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub struct WorkloadHistory {
+    pub exited_zero: u8,
+    pub failed: u8,
+    pub aborted: u8,
+    pub term_accepted: u8,
+    pub rss_samples: u8,
+    pub wall_samples: u8,
+    pub peak_wait4_rss_bytes: Option<HistoryMeasurement>,
+    pub max_recorded_wall_ms: Option<HistoryMeasurement>,
+    pub latest_recorded_wall_ms: Option<HistoryMeasurement>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct HistoryMeasurement {
+    pub value: u64,
+    pub lower_bound: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -224,6 +317,8 @@ pub struct RecentJob {
     pub id: String,
     pub status: RecentStatus,
     pub audit: Option<Audit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_history: Option<WorkloadHistory>,
     pub slot_released: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub saving_result: bool,
@@ -253,7 +348,7 @@ pub enum ReleaseOrigin {
 #[derive(Serialize, Deserialize)]
 pub enum Recovery {
     Offer(String),
-    Released(Release),
+    Released(Box<Release>),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -272,6 +367,108 @@ pub enum AdmissionWaitReason {
     Unknown,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct OverlapWait {
+    pub reason: OverlapWaitReason,
+    pub checked_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecondSlotAdvice {
+    pub check: SecondSlotCheck,
+    pub checked_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<Pressure>,
+    #[serde(
+        default,
+        deserialize_with = "optional_diagnostic",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub inputs: Option<SecondSlotInputs>,
+}
+
+fn optional_diagnostic<'de, D: serde::Deserializer<'de>, T: DeserializeOwned>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    // Advisory history must not make the authoritative attempt row unreadable.
+    let raw = Option::<Box<serde_json::value::RawValue>>::deserialize(input)?;
+    Ok(raw.and_then(|raw| serde_json::from_str(raw.get()).ok()))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecondSlotInputs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paging: Option<PagingComparison>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<CpuComparison>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagingComparison {
+    pub interval_us: u64,
+    pub page_bytes: u32,
+    pub swap_in_pages: u64,
+    pub swap_out_pages: u64,
+    pub max_swap_in_bytes_per_sec: u64,
+    pub max_swap_out_bytes_per_sec: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuComparison {
+    pub idle_ticks: u64,
+    pub total_ticks: u64,
+    pub min_idle_basis_points: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum SecondSlotCheck {
+    Eligible,
+    Deferred { reason: OverlapWaitReason },
+    DiskBelowFloor,
+    DiskUnavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlapWaitReason {
+    HolderNotRunning,
+    IncumbentEstimateUnavailable,
+    CandidateUnclassified,
+    ReserveBudget,
+    HostEvidenceUnavailable,
+    Pressure,
+    Paging,
+    CpuEvidenceUnavailable,
+    CpuHeadroom,
+}
+
+impl OverlapWaitReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HolderNotRunning => "holder_not_running",
+            Self::IncumbentEstimateUnavailable => "incumbent_estimate_unavailable",
+            Self::CandidateUnclassified => "candidate_unclassified",
+            Self::ReserveBudget => "reserve_budget",
+            Self::HostEvidenceUnavailable => "host_evidence_unavailable",
+            Self::Pressure => "pressure",
+            Self::Paging => "paging",
+            Self::CpuEvidenceUnavailable => "cpu_evidence_unavailable",
+            Self::CpuHeadroom => "cpu_headroom",
+        }
+    }
+
+    pub fn retry(self) -> &'static str {
+        match self {
+            Self::IncumbentEstimateUnavailable
+            | Self::CandidateUnclassified
+            | Self::ReserveBudget => "after-holder-change",
+            Self::HolderNotRunning => "after-owner-update",
+            _ => "on-next-sample",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
     ConfirmCaller(String),
@@ -286,11 +483,13 @@ pub enum Reply {
         #[serde(default)]
         owner: Option<Owner>,
         lengths: Option<[u64; 2]>,
-        audit: Option<Audit>,
+        audit: Option<Box<Audit>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recovery: Option<Recovery>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         admission_wait: Option<Box<AdmissionWait>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overlap_wait: Option<OverlapWait>,
     },
     StaleRelease,
     Error(String),
@@ -375,7 +574,7 @@ pub fn socket_option<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     #[test]
     fn job_reply_omits_missing_disk_wait_and_unknown_free_bytes() {
@@ -394,5 +593,82 @@ mod tests {
         frame["Job"]["admission_wait"]["free_bytes"] = json!(0);
         let reply: Reply = serde_json::from_value(frame.clone()).unwrap();
         assert_eq!(serde_json::to_value(reply).unwrap(), frame);
+        frame["Job"]
+            .as_object_mut()
+            .unwrap()
+            .remove("admission_wait");
+        frame["Job"]["overlap_wait"] = json!({"reason": "cpu_headroom", "checked_at_ms": 15});
+        let reply: Reply = serde_json::from_value(frame.clone()).unwrap();
+        assert_eq!(serde_json::to_value(reply).unwrap(), frame);
+    }
+
+    #[test]
+    fn recovery_reply_keeps_legacy_json_and_full_width_preview_duration() {
+        let plain = json!({
+            "Job": {
+                "status": "LaunchUnknown",
+                "owner": null,
+                "lengths": null,
+                "audit": {
+                    "slot_occupied": true,
+                    "submitted_ms": 1,
+                    "granted_ms": 2,
+                    "started_ms": null,
+                    "finished_ms": null
+                }
+            }
+        });
+        let mut observed = plain.clone();
+        observed["Job"]["audit"]["admission_preview"] = json!({
+            "pressure": "warning",
+            "paging": {
+                "state": "observed",
+                "window_start_mono_us": 1,
+                "window_us": u64::from(u32::MAX) + 1,
+                "swap_in_pages": 2,
+                "swap_out_pages": 3
+            },
+            "verdict": "defer",
+            "workload_memory": "unknown",
+            "sample_mono_us": 4
+        });
+        let mut advised = observed.clone();
+        advised["Job"]["audit"]["second_slot_advice"] = json!({
+            "check": {"decision": "eligible"},
+            "checked_at_ms": 12,
+            "inputs": {"cpu": {"idle_ticks": 5, "total_ticks": 10, "min_idle_basis_points": 5000}}
+        });
+        let malformed = serde_json::to_string(&advised)
+            .unwrap()
+            .replace(r#""idle_ticks":5"#, r#""idle_ticks":1e9999"#);
+        let reply: Reply = serde_json::from_str(&malformed).unwrap();
+        let mut without_inputs = advised.clone();
+        without_inputs["Job"]["audit"]["second_slot_advice"]
+            .as_object_mut()
+            .unwrap()
+            .remove("inputs");
+        assert_eq!(serde_json::to_value(reply).unwrap(), without_inputs);
+        let released = json!({"Released": {"origin": "VerifiedReboot", "released_ms": u64::MAX}});
+        let offer = json!({"Offer": "a".repeat(32)});
+        for frame in [plain, observed, advised] {
+            for recovery in [
+                None,
+                Some(Value::Null),
+                Some(offer.clone()),
+                Some(released.clone()),
+            ] {
+                let mut input = frame.clone();
+                if let Some(value) = &recovery {
+                    input["Job"]["recovery"] = value.clone();
+                }
+                let reply: Reply =
+                    serde_json::from_slice(&serde_json::to_vec(&input).unwrap()).unwrap();
+                let mut expected = frame.clone();
+                if let Some(value) = recovery.filter(|value| !value.is_null()) {
+                    expected["Job"]["recovery"] = value;
+                }
+                assert_eq!(serde_json::to_value(reply).unwrap(), expected);
+            }
+        }
     }
 }

@@ -21,8 +21,8 @@ use super::{Running, SpawnError, StreamCapture, require_waitable_children};
 use crate::{
     invalid,
     protocol::{
-        Invocation, Outcome, Phase, Status, TermAttempt, check_id, peer_credentials, read_frame,
-        send_frame,
+        Invocation, ObservedMemory, Outcome, Phase, Status, TermAttempt, check_id,
+        peer_credentials, read_frame, send_frame,
     },
     storage::{self, SpawnPermit},
 };
@@ -123,6 +123,8 @@ pub enum AttemptResult {
         started_ms: u64,
         finished_ms: u64,
         cancel_requested: Option<TermAttempt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observed_memory: Option<ObservedMemory>,
     },
 }
 
@@ -161,11 +163,20 @@ impl Startup {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+struct LaunchIdentity {
+    #[serde(flatten)]
+    identity: Identity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    executable: Option<PathBuf>,
+}
+
 pub fn start(
     binary: &Path,
     root: &Path,
     permit: SpawnPermit,
     invocation: Invocation,
+    executable: Option<PathBuf>,
 ) -> io::Result<(Child, io::Result<Ready>)> {
     let (id, nonce) = permit.into_identity();
     let identity = Identity { id, nonce };
@@ -193,7 +204,13 @@ pub fn start(
     // Command retains the owner endpoint until dropped, including on error.
     drop(command);
     let ready = (|| {
-        send_frame(&mut parent, &identity)?;
+        send_frame(
+            &mut parent,
+            &LaunchIdentity {
+                identity,
+                executable,
+            },
+        )?;
         send_frame(&mut parent, &invocation)?;
         let mut byte = [0];
         parent.read_exact(&mut byte)?;
@@ -224,7 +241,13 @@ pub fn run() -> io::Result<()> {
     if !same_user(handoff.get_ref())? {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let identity: Identity = read_frame(&mut handoff)?;
+    let LaunchIdentity {
+        identity,
+        executable,
+    } = read_frame(&mut handoff)?;
+    if executable.as_ref().is_some_and(|path| !path.is_absolute()) {
+        return Err(invalid("selected executable must be absolute"));
+    }
     check_id(&identity.id)?;
     if !storage::read_record(root, &identity.id)?.is_some_and(|record| {
         matches!(record.phase, Phase::Granted)
@@ -266,7 +289,8 @@ pub fn run() -> io::Result<()> {
                     .spawn_scoped(scope, move || {
                         // EOF wakes the control loop even if the worker unwinds.
                         let _notify = notify;
-                        Running::launch(invocation, files).map(|running| (running, super::now_ms()))
+                        Running::launch(invocation, executable.as_deref(), files)
+                            .map(|running| (running, super::now_ms()))
                     })
                     .map_err(SpawnError::Rejected)?;
                 // Keep fd 0 open throughout spawn. On Darwin, accepting from the
@@ -277,9 +301,10 @@ pub fn run() -> io::Result<()> {
             drop(handoff);
             match spawned {
                 Ok((mut running, started_ms)) => loop {
-                    if let Some((outcome, captures, cancel_requested)) = running.finished() {
+                    if let Some((reaped, captures, cancel_requested)) = running.finished() {
                         break AttemptResult::Exited {
-                            outcome,
+                            outcome: reaped.outcome,
+                            observed_memory: reaped.observed_memory,
                             captures,
                             started_ms,
                             finished_ms: super::now_ms(),

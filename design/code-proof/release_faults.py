@@ -1,5 +1,6 @@
 """Inject release write faults into a scratch copy, then exercise stock CLI clients."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,13 +12,41 @@ import tempfile
 
 from launch_windows import A, B, build, replace_once
 from probe import kill_wait, until
+from pair_release_faults import pair_drill
+
+
+def verify_stock_marker_migration(client, root):
+    root.mkdir(mode=0o700)
+    opts = dict(cwd=root, env={"CHILL_STATE_DIR": str(root)})
+    record = root / f"{A}.json"
+    legacy = root / "release-intent"
+    original = b'{"fingerprint":"stock-migration","phase":"Granted"}'
+    record.write_bytes(original)
+    legacy.write_text(A)
+    daemon = subprocess.Popen([client, "serve"], **opts)
+    try:
+        def held():
+            status = subprocess.run(
+                [client, "status", A], **opts, capture_output=True, text=True, timeout=4,
+            )
+            return status.returncode == 0 and "slot blocked" in status.stdout
+
+        until(held, "supplied uninstrumented daemon did not preserve the legacy hold")
+        marker = root / "release-intents" / A
+        assert marker.is_file(), "supplied uninstrumented daemon did not migrate the legacy marker"
+        assert json.loads(marker.read_bytes()) == {"id": A, "nonce": None}
+        assert not legacy.exists() and record.read_bytes() == original
+    finally:
+        kill_wait(daemon)
+    print("PASS supplied uninstrumented daemon migrated exact legacy marker without releasing")
 
 
 def drill(client, injected, root, stage, restart):
     root.mkdir(mode=0o700)
     opts = dict(cwd=root, env={"CHILL_STATE_DIR": str(root)})
     record = root / f"{A}.json"
-    intent = root / "release-intent"
+    intent = root / "release-intents" / A
+    b_intent = intent.with_name(B)
     fault = root / stage
 
     def cli(*args, code=0, contains=""):
@@ -59,7 +88,7 @@ def drill(client, injected, root, stage, restart):
             if stage == "before-intent":
                 assert not intent.exists()
             else:
-                assert intent.read_text() == A
+                assert json.loads(intent.read_text()) == {"id": A, "nonce": None}
                 if stage == "after-intent":
                     assert intent.stat().st_ino != marker_inode
                     marker_inode = intent.stat().st_ino
@@ -95,7 +124,7 @@ def drill(client, injected, root, stage, restart):
         if visible:
             assert record.read_bytes() == decision and record.stat().st_ino != inode
         if stale_cleanup:
-            assert intent.read_text() == A
+            assert json.loads(intent.read_text()) == {"id": A, "nonce": None}
             b_record = root / f"{B}.json"
             cli("submit", "--key", B, "--", sys.executable, "-c",
                 "import os,pathlib,time; stop=pathlib.Path('b-stop'); "
@@ -112,10 +141,10 @@ def drill(client, injected, root, stage, restart):
             assert cli("release", A, offer) == confirmed
             assert cli("status", B) == live and not (root / "b-stopped").exists()
             assert (b_record.read_bytes(), b_record.stat().st_ino) == before
-            assert intent.read_text() == A
+            assert json.loads(intent.read_text()) == {"id": A, "nonce": None}
 
             # B's owner normally survives daemon loss. Lose this exact fixture owner
-            # as well to exercise a fresh unresolved B and intent supersession.
+            # as well to exercise a fresh unresolved B beside completed A's marker.
             owner, session, workload = map(int, (root / "b-owner").read_text().split())
             assert owner == session and owner != daemon.pid and os.getpgid(workload) == workload
             os.kill(owner, signal.SIGKILL)
@@ -129,15 +158,22 @@ def drill(client, injected, root, stage, restart):
             until(lambda: (root / "b-stopped").exists(), "B did not stop")
             (root / "before-intent").touch()
             cli("release", B, b_offer, code=125, contains="injected")
-            assert intent.read_text() == A
+            assert json.loads(intent.read_text()) == {"id": A, "nonce": None}
+            assert not b_intent.exists()
             (root / "before-intent").unlink()
             (root / "before-release").touch()
             cli("release", B, b_offer, code=125, contains="injected")
-            assert intent.read_text() == B and "release" not in json.loads(b_record.read_bytes())
+            assert json.loads(b_intent.read_text()) == {"id": B, "nonce": json.loads(b_record.read_bytes())["nonce"]}
+            assert json.loads(intent.read_text()) == {"id": A, "nonce": None}
+            assert "release" not in json.loads(b_record.read_bytes())
             (root / "before-release").unlink()
             cleanup_fault.unlink()
             cli("release", B, b_offer, contains="launch-unknown slot-released")
-            print("PASS failed cleanup, durable intent supersession, and duplicate acknowledgement")
+            assert not b_intent.exists() and intent.exists()
+            kill_wait(daemon)
+            daemon = start()
+            until(ready, "stale A marker did not repair on healthy reopen")
+            print("PASS failed cleanup, independent durable intents, and duplicate acknowledgement")
         assert not intent.exists()
         if retained:
             for _ in range(2):
@@ -177,8 +213,11 @@ def drill(client, injected, root, stage, restart):
 
 if __name__ == "__main__":
     repo = Path(__file__).resolve().parents[2]
-    with tempfile.TemporaryDirectory(dir="/tmp", prefix="wc-release-") as scratch:
-        copy = Path(scratch)
+    copy = Path(tempfile.mkdtemp(dir="/tmp", prefix="wc-release-"))
+    try:
+        client = Path(sys.argv[1]).resolve()
+        stock_digest = hashlib.sha256(client.read_bytes()).digest()
+        verify_stock_marker_migration(client, copy / "stock-marker")
         for name in ("Cargo.toml", "Cargo.lock"):
             shutil.copy2(repo / name, copy)
         shutil.copytree(repo / "src", copy / "src")
@@ -190,29 +229,67 @@ if __name__ == "__main__":
         temp.as_file().sync_all()?;''')
         replace_once(storage, "    temp.persist(path)?;", '''
         let job = path.extension().is_some_and(|ext| ext == "json");
-        let intent = path.ends_with(RELEASE_INTENT);
-        if intent && path.with_file_name("before-intent").exists() {
+        let intent = path.parent().is_some_and(|parent| parent.ends_with(RELEASE_INTENTS));
+        let state = if intent { path.parent().and_then(Path::parent) } else { path.parent() };
+        let fault = |stage: &str| state.is_some_and(|state| {
+            state.join(stage).exists()
+                || path.file_stem().is_some_and(|id| state.join(format!("{stage}-{}", id.to_string_lossy())).exists())
+        });
+        if intent && fault("before-intent") {
             return Err(io::Error::other("injected error before intent rename"));
         }
-        if job && path.with_file_name("before-release").exists() {
+        if job && fault("before-release") {
             return Err(io::Error::other("injected error before rename"));
         }
         temp.persist(path)?;
-        if intent && path.with_file_name("after-intent").exists() {
+        if intent && fault("after-intent") {
             return Err(io::Error::other("injected error after intent rename, before directory sync"));
         }
-        if job && path.with_file_name("after-release").exists() {
+        if job && fault("after-release") {
             return Err(io::Error::other("injected error after rename, before directory sync"));
         }''')
-        replace_once(storage, "        let _ = fs::remove_file(self.root.join(RELEASE_INTENT));", '''
-        if self.root.join("cleanup-intent").exists() {
+        replace_once(storage, "        let _ = fs::remove_file(self.root.join(RELEASE_INTENTS).join(id));", '''
+        if self.root.join("cleanup-intent").exists() || self.root.join(format!("cleanup-intent-{id}")).exists() {
             return;
         }
-        let _ = fs::remove_file(self.root.join(RELEASE_INTENT));''')
-        binary = build(copy)
+        let _ = fs::remove_file(self.root.join(RELEASE_INTENTS).join(id));''')
+        binary = build(copy, target=copy / "target")
         for n, (stage, restart) in enumerate([
             ("before-sync", False), ("before-release", False), ("before-release", True),
             ("after-release", False), ("after-release", True),
             ("before-intent", False), ("after-intent", False), ("after-intent", True),
         ]):
-            drill(Path(sys.argv[1]).resolve(), binary, copy / str(n), stage, restart)
+            drill(client, binary, copy / str(n), stage, restart)
+
+        scheduler = copy / "src/scheduler.rs"
+        replace_once(scheduler, "const ADMISSION_CAPACITY: usize = 1;",
+                     "const ADMISSION_CAPACITY: usize = 2;")
+        binary = build(copy, target=copy / "target")
+        for stage in ("before-release", "after-release", "cleanup-intent"):
+            pair_drill(client, binary, copy / f"pair-{stage}", stage)
+        replace_once(storage,
+                     "        // Establish the parent entry even when a previous writer saw an unsynced directory.",
+                     '''
+        // Mutant: one scalar slot overwrites every other pending marker.
+        for sibling in fs::read_dir(&directory)? {
+            let sibling = sibling?.path();
+            if sibling != path {
+                fs::remove_file(sibling)?;
+            }
+        }''')
+        binary = build(copy, target=copy / "target")
+        try:
+            pair_drill(client, binary, copy / "scalar-mutant",
+                       "before-release", mutant=True)
+        except AssertionError as failed:
+            if str(failed) != "two exact release intents did not coexist":
+                raise
+            print("PASS scalar overwrite was rejected by the simultaneous-intent witness")
+        else:
+            raise AssertionError("scalar overwrite was not detected")
+        assert hashlib.sha256(client.read_bytes()).digest() == stock_digest, "supplied binary changed"
+    except BaseException:
+        print(f"Release fault scratch retained: {copy}", file=sys.stderr)
+        raise
+    else:
+        shutil.rmtree(copy)

@@ -5,12 +5,13 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    io::{self, Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
-const RELEASE_INTENT: &str = "release-intent";
+const LEGACY_RELEASE_INTENT: &str = "release-intent";
+const RELEASE_INTENTS: &str = "release-intents";
 const ADMISSION: &str = "admission";
 pub const STAGING_PREFIX: &str = ".record-";
 
@@ -29,6 +30,49 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_boot: Option<BootEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_grant: Option<PairedGrant>,
+}
+
+impl Record {
+    pub fn grant_slot(&self) -> GrantSlot {
+        self.paired_grant
+            .as_ref()
+            .map_or(GrantSlot::First, |grant| grant.slot)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantSlot {
+    First,
+    Second,
+}
+
+impl GrantSlot {
+    pub fn other(self) -> Self {
+        match self {
+            Self::First => Self::Second,
+            Self::Second => Self::First,
+        }
+    }
+}
+
+/// Grant-time link to the exact holder already durable in the opposite slot.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairedGrant {
+    pub slot: GrantSlot,
+    pub peer_id: String,
+    pub peer_nonce: [u8; 16],
+}
+
+#[derive(Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseIntent {
+    pub id: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub nonce: Option<[u8; 16]>,
 }
 
@@ -135,24 +179,89 @@ impl Storage {
         self.replace(&self.root.join(ADMISSION), &serde_json::to_vec(&admission)?)
     }
 
-    pub fn release_intent(&self) -> io::Result<Option<String>> {
-        match fs::read_to_string(self.root.join(RELEASE_INTENT)) {
-            Ok(id) => {
-                check_id(&id)?;
-                Ok(Some(id))
-            }
+    pub fn legacy_release_intent(&self) -> io::Result<Option<String>> {
+        let Some(mut file) = open_release_marker(&self.root.join(LEGACY_RELEASE_INTENT))? else {
+            return Ok(None);
+        };
+        let mut id = String::new();
+        file.read_to_string(&mut id)?;
+        check_id(&id)?;
+        Ok(Some(id))
+    }
+
+    pub fn finish_legacy_release_migration(&self) -> io::Result<()> {
+        fs::remove_file(self.root.join(LEGACY_RELEASE_INTENT))?;
+        self.sync_directory()
+    }
+
+    fn release_directory(&self) -> io::Result<Option<PathBuf>> {
+        let path = self.root.join(RELEASE_INTENTS);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => validate_private_dir(&metadata).map(|()| Some(path)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    pub fn write_release_intent(&self, id: &str) -> io::Result<()> {
-        self.replace(&self.root.join(RELEASE_INTENT), id.as_bytes())
+    pub fn release_intents(&self) -> io::Result<Vec<ReleaseIntent>> {
+        let Some(path) = self.release_directory()? else {
+            return Ok(Vec::new());
+        };
+        let mut intents = Vec::new();
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let id = name
+                .to_str()
+                .ok_or_else(|| crate::invalid("invalid release intent name"))?;
+            if id.starts_with(STAGING_PREFIX) && entry.file_type()?.is_file() {
+                continue; // A crash can leave an uncommitted staging file.
+            }
+            intents.push(
+                read_release_intent(&entry.path(), id)?
+                    .ok_or_else(|| crate::invalid("missing release intent"))?,
+            );
+        }
+        Ok(intents)
     }
 
-    pub fn clear_release_intent(&self) {
-        // A surviving intent is safe to repair. Cleanup cannot undo the decision.
-        let _ = fs::remove_file(self.root.join(RELEASE_INTENT));
+    pub fn release_intent(&self, id: &str) -> io::Result<Option<ReleaseIntent>> {
+        match self.release_directory()? {
+            Some(path) => read_release_intent(&path.join(id), id),
+            None => Ok(None),
+        }
+    }
+
+    pub fn write_release_intent(&self, id: &str, nonce: Option<[u8; 16]>) -> io::Result<()> {
+        check_id(id)?;
+        let directory = match self.release_directory()? {
+            Some(path) => path,
+            None => {
+                let path = self.root.join(RELEASE_INTENTS);
+                fs::DirBuilder::new().mode(0o700).create(&path)?;
+                path
+            }
+        };
+        let path = directory.join(id);
+        let intent = ReleaseIntent {
+            id: id.to_owned(),
+            nonce,
+        };
+        if read_release_intent(&path, id)?.is_some_and(|existing| existing != intent) {
+            return Err(crate::invalid("release intent does not match grant"));
+        }
+        replace(
+            &File::open(&directory)?,
+            &path,
+            &serde_json::to_vec(&intent)?,
+        )?;
+        // Establish the parent entry even when a previous writer saw an unsynced directory.
+        self.sync_directory()
+    }
+
+    pub fn clear_release_intent(&self, id: &str) {
+        // A surviving intent is safe to repair. Never clear another job's marker.
+        let _ = fs::remove_file(self.root.join(RELEASE_INTENTS).join(id));
     }
 
     pub fn boot_evidence(&self) -> Option<BootEvidence> {
@@ -223,6 +332,33 @@ impl Storage {
     pub fn prune_output(&self, id: &str) -> io::Result<()> {
         prune_output(&self.root, &self.directory, id)
     }
+}
+
+fn open_release_marker(path: &Path) -> io::Result<Option<File>> {
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) if file.metadata()?.is_file() => Ok(Some(file)),
+        Ok(_) => Err(crate::invalid("release intent must be a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_release_intent(path: &Path, id: &str) -> io::Result<Option<ReleaseIntent>> {
+    check_id(id)?;
+    let Some(file) = open_release_marker(path)? else {
+        return Ok(None);
+    };
+    let intent: ReleaseIntent = serde_json::from_reader(file)?;
+    if intent.id != id {
+        return Err(crate::invalid(
+            "release intent ID does not match its filename",
+        ));
+    }
+    Ok(Some(intent))
 }
 
 pub fn read_record(root: &Path, id: &str) -> io::Result<Option<Record>> {

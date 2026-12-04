@@ -2,12 +2,14 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use crate::host_memory::{CaptureError, ClockStamp, Level, Sample, SwapCounters};
+use crate::host_memory::{
+    ClockStamp, Level, Sample,
+    paging::{Gap, MAX_WINDOW_US, PagingTracker, Window},
+};
 
 pub mod incident;
 
 pub const INTERVAL_MS: u64 = 4_000;
-pub const MAX_WINDOW_US: u64 = 12_000_000;
 pub const ACTIVE_BYTES_PER_SEC: u64 = 1_048_576;
 const ENTRY_SAMPLES: usize = 4;
 const ACTIVE_WINDOWS: usize = 2;
@@ -36,72 +38,6 @@ const DEVELOPMENT_DEFAULTS: DevelopmentDefaults = DevelopmentDefaults {
     recovery_samples: RECOVERY_SAMPLES,
 };
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Gap {
-    FirstSample,
-    MissingClock,
-    CaptureSuspended,
-    CaptureTooLong,
-    InterSampleSuspended,
-    MissingCounters,
-    ClockRollbackOrDuplicate,
-    PageSizeChanged,
-    CounterRollback,
-    #[serde(rename = "gap")]
-    StaleInterval,
-}
-
-impl From<CaptureError> for Gap {
-    fn from(error: CaptureError) -> Self {
-        match error {
-            CaptureError::MissingClock => Self::MissingClock,
-            CaptureError::ClockRollback => Self::ClockRollbackOrDuplicate,
-            CaptureError::Suspended => Self::CaptureSuspended,
-            CaptureError::TooLong => Self::CaptureTooLong,
-        }
-    }
-}
-
-// Only a ready sample can contribute to a rate. A quarantined sample is
-// the last trusted floor, retained across missing and regressed observations.
-#[derive(Clone, Copy)]
-enum Baseline {
-    Ready(Sample),
-    Quarantined(Sample),
-}
-
-struct SamplePair {
-    start: ClockStamp,
-    end: ClockStamp,
-    old: SwapCounters,
-    new: SwapCounters,
-}
-
-impl SamplePair {
-    fn checked(previous: Sample, current: Sample) -> Result<Self, Gap> {
-        let start = previous.clock?;
-        let end = current.clock?;
-        end.require_newer_than(start)?;
-        let (old, new) = previous
-            .swap
-            .zip(current.swap)
-            .ok_or(Gap::MissingCounters)?;
-        if old.page_bytes != new.page_bytes {
-            return Err(Gap::PageSizeChanged);
-        }
-        if new.in_pages < old.in_pages || new.out_pages < old.out_pages {
-            return Err(Gap::CounterRollback);
-        }
-        Ok(Self {
-            start,
-            end,
-            old,
-            new,
-        })
-    }
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum Paging {
@@ -119,34 +55,24 @@ enum Paging {
 }
 
 impl Paging {
-    fn between(
-        SamplePair {
-            start,
-            end,
-            old,
-            new,
-        }: SamplePair,
-    ) -> Result<Self, Gap> {
-        let interval_ns = end.elapsed_ns_since(start).map_err(|error| match error {
-            CaptureError::Suspended => Gap::InterSampleSuspended,
-            other => other.into(),
-        })?;
-        if interval_ns > u128::from(MAX_WINDOW_US) * 1_000 {
-            return Err(Gap::StaleInterval);
-        }
-        let interval_us = (interval_ns / 1_000) as u64;
-        let swap_in_pages = new.in_pages - old.in_pages;
-        let swap_out_pages = new.out_pages - old.out_pages;
-        let bytes_per_sec =
-            |pages| pages as f64 * f64::from(new.page_bytes) * 1_000_000.0 / interval_us as f64;
-        Ok(Self::Observed {
+    fn observed(window: Window) -> Self {
+        let Window {
             interval_us,
-            page_bytes: new.page_bytes,
+            page_bytes,
+            swap_in_pages,
+            swap_out_pages,
+            ..
+        } = window;
+        let bytes_per_sec =
+            |pages| pages as f64 * f64::from(page_bytes) * 1_000_000.0 / interval_us as f64;
+        Self::Observed {
+            interval_us,
+            page_bytes,
             swap_in_pages,
             swap_out_pages,
             swap_in_bytes_per_sec: bytes_per_sec(swap_in_pages),
             swap_out_bytes_per_sec: bytes_per_sec(swap_out_pages),
-        })
+        }
     }
 
     fn active(self) -> bool {
@@ -294,7 +220,7 @@ struct Episode {
 pub struct Monitor {
     epoch: String,
     epoch_unix_ms: u64,
-    baseline: Option<Baseline>,
+    paging: PagingTracker,
     last_observation: Option<Observation>,
     state: ObservedState,
     unknown_streak: u8,
@@ -336,7 +262,7 @@ impl Monitor {
         let mut monitor = Self {
             epoch,
             epoch_unix_ms,
-            baseline: None,
+            paging: PagingTracker::default(),
             last_observation: None,
             state: ObservedState::Unknown,
             unknown_streak: 0,
@@ -353,45 +279,15 @@ impl Monitor {
         monitor
     }
 
-    fn measure_paging(&mut self, sample: Sample) -> Result<Paging, Gap> {
-        let Some(baseline) = self.baseline else {
-            sample.clock?;
-            sample.swap.ok_or(Gap::MissingCounters)?;
-            self.baseline = Some(Baseline::Ready(sample));
-            return Err(Gap::FirstSample);
-        };
-        let (floor, quarantined) = match baseline {
-            Baseline::Ready(previous) => (previous, false),
-            Baseline::Quarantined(previous) => (previous, true),
-        };
-
-        // Check raw order and counters before any duration or sleep decision.
-        // A stale interval must not let a regressed reading become the new floor.
-        let pair = match SamplePair::checked(floor, sample) {
-            Ok(pair) => pair,
-            Err(Gap::PageSizeChanged) if !quarantined => {
-                self.baseline = Some(Baseline::Ready(sample));
-                return Err(Gap::PageSizeChanged);
-            }
-            Err(reason) => {
-                self.baseline = Some(Baseline::Quarantined(floor));
-                return Err(reason);
-            }
-        };
-        self.baseline = Some(Baseline::Ready(sample));
-        if quarantined {
-            return Err(Gap::FirstSample);
-        }
-        Paging::between(pair)
-    }
-
     pub fn observe(&mut self, sample: Sample, queue: impl FnOnce() -> Option<QueueCounts>) {
         let observation = Observation {
             sampled_unix_ms: sample.sampled_unix_ms,
             mono_us: sample.clock.ok().and_then(ClockStamp::mono_us),
             level: sample.level,
             paging: self
-                .measure_paging(sample)
+                .paging
+                .observe(sample)
+                .map(Paging::observed)
                 .unwrap_or_else(|reason| Paging::Unknown { reason }),
         };
         self.last_observation = Some(observation);
@@ -575,6 +471,7 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+    use crate::host_memory::{CaptureError, SwapCounters};
 
     fn at(second: u64, level: Option<Level>, out_pages: u64) -> Sample {
         Sample {
@@ -903,7 +800,7 @@ mod tests {
             ),
             "sleep-spanning capture was not rejected"
         );
-        assert!(matches!(monitor.baseline, Some(Baseline::Quarantined(_))));
+        assert!(!monitor.paging.has_ready_baseline());
         monitor.observe(at(12, normal, 65_636), no_queue_poll);
         assert!(matches!(
             monitor.last_observation.unwrap().paging,
@@ -1090,7 +987,7 @@ mod tests {
                         quiet = 0;
                     } else {
                         let previously_open = monitor.episode.is_some();
-                        let baseline = matches!(monitor.baseline, Some(Baseline::Ready(_)));
+                        let baseline = monitor.paging.has_ready_baseline();
                         second += if input == 4 { 16 } else { 4 };
                         if input != 5 {
                             pages += 1024;
@@ -1258,9 +1155,11 @@ mod tests {
     #[test]
     fn pressure_invalid_windows_do_not_supply_rates() {
         let between = |previous: Option<Sample>, current| {
-            let mut monitor = Monitor::new("epoch-1".into(), 1, None);
-            monitor.baseline = previous.map(Baseline::Ready);
-            monitor.measure_paging(current)
+            let mut paging = PagingTracker::default();
+            if let Some(previous) = previous {
+                assert!(matches!(paging.observe(previous), Err(Gap::FirstSample)));
+            }
+            paging.observe(current)
         };
         let a = at(10, Some(Level::Warning), 100);
         let mut b = at(14, Some(Level::Warning), 200);

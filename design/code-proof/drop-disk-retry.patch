@@ -1,11 +1,16 @@
+diff --git a/src/scheduler.rs b/src/scheduler.rs
 --- a/src/scheduler.rs
 +++ b/src/scheduler.rs
-@@ -177,7 +177,7 @@
+@@ -201,11 +201,7 @@
      pub fn run(&mut self, inbox: Receiver<Mail>) -> io::Result<()> {
          loop {
              self.advance()?;
--            let mut timeout = self.disk_admission.retry_in();
+-            let mut timeout = self
+-                .holders
+-                .is_empty()
+-                .then(|| self.disk_admission.retry_in())
+-                .flatten();
 +            let mut timeout = None::<Duration>;
              if !self.owners.is_empty()
-                 || self
-                     .holder
+                 || self.holders.values().any(|hold| hold.next_probe.is_some())
+             {

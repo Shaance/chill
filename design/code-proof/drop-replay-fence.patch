@@ -1,10 +1,11 @@
 diff --git a/src/scheduler.rs b/src/scheduler.rs
 --- a/src/scheduler.rs
 +++ b/src/scheduler.rs
-@@ -156,6 +156,5 @@
+@@ -218,7 +218,6 @@
              } else {
-                 let mut hold = Holder::new(id);
+                 let mut hold = Holder::new();
                  Self::remember_contact(&mut hold, &record, observation)?;
--                scheduler.holder = Some(hold);
+-                scheduler.holders.insert(id, hold);
              }
          }
+         // Make visible state renames durable before accepting clients.

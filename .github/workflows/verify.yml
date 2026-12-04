@@ -21,8 +21,9 @@ jobs:
       - name: Check sleep evidence parser with synthetic records
         run: python3 -B design/code-proof/sleep_wake.py parser
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      - name: Run Clippy through the just-built Chill CLI
+        run: python3 -B design/code-proof/queued_clippy.py target/debug/chill
       - name: Verify that FIFO disk retry needs its idle timer
         run: sh design/code-proof/disk-retry-control.sh
       - name: Verify restart recovery through the CLI
@@ -49,6 +50,19 @@ jobs:
           python3 -B -u design/code-proof/service_launchd.py target/debug/chill
       - name: Verify pressure decisions and their mutation controls on macOS
         run: CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" sh design/code-proof/pressure-decision.sh
+
+  overlap:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: cargo fetch --locked
+      - name: Exercise configured second grants with controlled inputs
+        run: |
+          python3 -B design/code-proof/check-overlap-cleanup.py
+          python3 -B design/code-proof/overlap_cli.py
 
   launch-proof:
     runs-on: ubuntu-latest
@@ -77,6 +91,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/solver"
           "$RUNNER_TEMP/solver/bin/pip" install z3-solver==4.13.4.0
           "$RUNNER_TEMP/solver/bin/python" -B check.py
+          "$RUNNER_TEMP/solver/bin/python" -B check-pair-release-intent.py "$RUNNER_TEMP/solver/bin/z3"
       - name: Check retained-key retries and reproduce the fresh-key counterexample
         run: |
           jar="$RUNNER_TEMP/tla2tools.jar"
@@ -91,6 +106,11 @@ jobs:
       - name: Check queue safety, conditional progress, and their negative controls
         working-directory: design/queue-proof
         run: TLA2TOOLS="$RUNNER_TEMP/tla2tools.jar" sh check.sh
+      - name: Check resource profile reservation and mutation models
+        working-directory: design/queue-proof
+        run: |
+          python3 -B check-profile-source.py
+          TLA2TOOLS="$RUNNER_TEMP/tla2tools.jar" sh check-reservations.sh
       - name: Check recovery, owned groups, and bounded sleep
         working-directory: design/recovery-contract
         run: TLA2TOOLS="$RUNNER_TEMP/tla2tools.jar" sh check.sh

@@ -20,7 +20,7 @@ HOLD = ("/bin/sh", "-c", "touch a-started; i=0; "
 NEXT = ("/bin/sh", "-c", "touch next-started; printf next")
 PERSIST = "    temp.persist(path)?;\n    directory.sync_all()"
 ENQUEUE = '''    scheduler
-        .send((request, uid, caller, reply))
+        .send((request, uid, caller, classified, reply))
         .map_err(io::Error::other)?;'''
 FAULT = '''    let fault = if path.ends_with("admission") {
         fs::read_to_string(path.with_extension("fault")).unwrap_or_default()

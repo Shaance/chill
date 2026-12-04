@@ -46,4 +46,6 @@ For suspend/reconnect changes, the same recovery-contract checker runs the [slee
 
 ## Coverage and rechecks
 
+When changing overlap limits, follow the [resource arithmetic map](../../../design/code-proof/resource-arithmetic.md) for the inclusive CPU and paging comparisons and the checked memory, scratch and disk bounds. Its Z3 checks and intentional faults cover the integer arithmetic. The listed Rust tests exercise the production decision path. Advice projection and scheduler custody have separate tests.
+
 The verified launch and recovery boundaries are recorded in the [operation map](../../../design/code-proof/README.md), which follows the caller and sole scheduler, `Storage::grant`, the private READY/GO handoff, `Running::{launch, finished}`, `OwnedGroup`, and `Scheduler::{replay, refresh_holder, accept_receipt, release}`. The bounded model gates state their separate caller, group, offer, and suspend bounds. Physical sleep, reboot, and power loss require separate evidence. When covered behavior changes, update the operation map and run the relevant stable checks, fault controls and restored executable checks listed here. If available, use `/maintain-formal-verification-skill` to guide that work.

@@ -139,6 +139,7 @@ fn launches_in_fixture_subprocess() {
         release: None,
         release_boot: None,
         nonce: None,
+        paired_grant: None,
         fingerprint: String::new(),
         audit: Some(protocol::Audit {
             slot_occupied: true,
@@ -146,9 +147,25 @@ fn launches_in_fixture_subprocess() {
             granted_ms: None,
             started_ms: None,
             finished_ms: None,
+            admission_preview: None,
+            observed_memory: None,
+            second_slot_advice: None,
         }),
     };
     let permit = storage.grant(ID, &mut record, 1, None).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let executable = (cut == "after-go").then(|| {
+        std::env::split_paths(&path)
+            .map(|directory| directory.join("python3"))
+            .find(|program| {
+                program
+                    .metadata()
+                    .is_ok_and(|file| file.mode() & 0o111 != 0 && file.is_file())
+            })
+            .expect("fixture Python must be installed")
+            .canonicalize()
+            .unwrap()
+    });
     let invocation = Invocation {
         cwd: root.as_os_str().as_encoded_bytes().to_vec(),
         argv: vec![
@@ -159,10 +176,17 @@ fn launches_in_fixture_subprocess() {
         ],
         env: vec![(
             b"PATH".to_vec(),
-            std::env::var_os("PATH").unwrap().into_encoded_bytes(),
+            if executable.is_some() {
+                // Only the selected executable can satisfy this launch.
+                root.join("empty-search")
+                    .into_os_string()
+                    .into_encoded_bytes()
+            } else {
+                path.into_encoded_bytes()
+            },
         )],
     };
-    let (mut owner, ready) = start(Path::new(BIN), &root, permit, invocation).unwrap();
+    let (mut owner, ready) = start(Path::new(BIN), &root, permit, invocation, executable).unwrap();
     let ready = ready.unwrap();
     drop(sentinel);
     fs::write("owner-ready", owner.id().to_string()).unwrap();
@@ -329,6 +353,22 @@ fn owner_receipt_survives_launcher_kill_and_reconstructs_both_captures() {
         else {
             panic!("expected exit 41 and one TERM intent")
         };
+        // Older owners wrote this same receipt shape without observed memory.
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join(ID).join("receipt")).unwrap()).unwrap();
+        legacy[1]["Exited"]
+            .as_object_mut()
+            .unwrap()
+            .remove("observed_memory");
+        let (_, older): (Identity, AttemptResult) = serde_json::from_value(legacy).unwrap();
+        assert!(matches!(
+            older,
+            AttemptResult::Exited {
+                outcome: Outcome::Exit(41),
+                observed_memory: None,
+                ..
+            }
+        ));
         let starts = fs::read_to_string(root.join("starts")).unwrap();
         assert_eq!(starts.lines().count(), 1);
         assert_eq!(starts.split_whitespace().nth(1).unwrap(), owner.to_string());
