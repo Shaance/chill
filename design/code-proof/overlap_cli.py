@@ -403,6 +403,7 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
         finishing_checked_at = None
         if observe and deferred == "paging":
             receipt = root / first_job / "receipt"
+            assert not receipt.exists() and not receipt.is_symlink(), receipt
             try:
                 # Keep the real owner in finishing until its advice is observed.
                 receipt.mkdir()
@@ -411,6 +412,7 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
                       "incumbent did not enter the finishing window", 8)
                 until(lambda: expected_decision("holder_not_running"),
                       "Observe did not reevaluate beside the finishing incumbent", 8)
+                assert "second_slot_advice=holder_not_running" in reading.split(), reading
                 finishing_checked_at = int(reading.split("advice_checked_at_ms=", 1)[1].split()[0])
                 held = record(first_job)
                 assert receipt.is_dir() and held["phase"] == "Granted" and held["nonce"] == first["nonce"]
@@ -455,20 +457,31 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
             audit = record(second_job)["audit"].get("second_slot_advice")
             evidence = (retained, audit)
             assert audit is not None, evidence
+            parts = [part.split("=", 1) for part in retained.split()
+                     if part.startswith(("advice_", "second_slot_advice=")) and "=" in part]
+            fields = dict(parts)
+            assert len(fields) == len(parts), evidence
             check = audit["check"]
-            saved_decision = check.get("reason", check["decision"])
-            fields = dict(field.split("=", 1) for field in retained.split() if "=" in field)
+            finishing = {"decision": "deferred", "reason": "holder_not_running"}
             expected_retained = "eligible" if deferred == "paging" else deferred
-            if check == {"decision": "deferred", "reason": "holder_not_running"}:
+            if check == finishing:
                 # Settling the owner may replace the earlier measured decision.
                 expected_retained = "holder_not_running"
                 assert audit["inputs"] == {} and "pressure" not in audit, evidence
-                assert "advice_pressure" not in fields, evidence
-                assert fields.get("advice_paging") == fields.get("advice_cpu") == "not_compared", evidence
+                assert fields == {
+                    "second_slot_advice": "holder_not_running",
+                    "advice_checked_at_ms": str(audit["checked_at_ms"]),
+                    "advice_paging": "not_compared",
+                    "advice_cpu": "not_compared",
+                }, evidence
+            else:
+                expected_check = {"decision": expected_retained}
+                if expected_retained not in ("eligible", "disk_below_floor"):
+                    expected_check = {"decision": "deferred", "reason": expected_retained}
+                assert check == expected_check, evidence
             if finishing_checked_at is not None:
-                assert saved_decision == "holder_not_running", evidence
-                assert audit["checked_at_ms"] == finishing_checked_at, evidence
-            assert fields.get("second_slot_advice") == saved_decision == expected_retained, evidence
+                assert check == finishing and audit["checked_at_ms"] == finishing_checked_at, evidence
+            assert fields.get("second_slot_advice") == expected_retained, evidence
             assert fields.get("advice_checked_at_ms") == str(audit["checked_at_ms"]), evidence
             if expected_retained == "eligible":
                 require_compared_inputs(retained, min_idle)
