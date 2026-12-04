@@ -144,16 +144,25 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
     if restart_observe:
         jobs[D] = ("d", 13)
     second_job = B if first_job == A else A
+    # The successor snapshots its incumbent's adopted result at entry.
+    if restart_observe:
+        entry_witness = (D, second_job)
+    elif observe and deferred == "eligible":
+        entry_witness = (second_job, first_job)
+    else:
+        entry_witness = None
     bin_names = {"a": "log-reader", "b": "feed-cli", "c": "tag-index", "d": "feed-refresh"}
     target_dirs = {label: root / f"target {label}" for label, _ in jobs.values()}
-    for label, code in jobs.values():
+    for job, (label, code) in jobs.items():
         cwd = root / label
         cwd.mkdir()
         expects_feature = unsupported_option and label == "b"
+        entry_check = ""
+        if entry_witness is not None and job == entry_witness[0]:
+            incumbent = root / f"{entry_witness[1]}.json"
+            entry_check = SNAPSHOT_INCUMBENT.format(record=shlex.quote(str(incumbent)))
         (cwd / "build").write_text(WORK.format(
-            # Open the scheduler's atomic job row as D's first workload action.
-            entry_check=SNAPSHOT_INCUMBENT.format(record=shlex.quote(str(root / f"{second_job}.json")))
-            if label == "d" else "",
+            entry_check=entry_check,
             label=label, exit_code=code, bin_name=bin_names[label],
             target=shlex.quote(str(target_dirs[label])),
             argument_count=10 if expects_feature else 8,
@@ -224,8 +233,8 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
             ), reply
         identity, receipt = json.loads((root / job / "receipt").read_bytes())
         assert identity == {"id": job, "nonce": grant["nonce"]}
+        assert receipt["Exited"]["outcome"] == {"Exit": code}
         assert len((root / label / "starts").read_text().splitlines()) == 1
-        return receipt
 
     def paired(first_id, second_id):
         first, second = record(first_id), record(second_id)
@@ -354,19 +363,21 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
         open_gate(second_job)
         if not restart_observe:
             result(first_job, first)
-        receipt = result(second_job, second)
+        result(second_job, second)
         if restart_observe:
             assert record(second_job)["nonce"] == second["nonce"]
             until(lambda: ready(D), "fresh successor did not run after both incumbents settled", 8)
             successor = record(D)
             assert successor["phase"] == "Granted" and "paired_grant" not in successor
             assert successor["nonce"] not in (first["nonce"], second["nonce"])
-            outcome = receipt["Exited"]["outcome"]
-            assert outcome == {"Exit": jobs[second_job][1]}
-            require_incumbent_exit_at_start(root / "d" / "incumbent-at-start.json", second["nonce"], outcome)
             open_gate(D)
             result(D, successor)
             ungranted(C, "Abandoned")
+        if entry_witness is not None:
+            started, incumbent = entry_witness
+            grant = first if incumbent == first_job else second
+            snapshot = root / jobs[started][0] / "incumbent-at-start.json"
+            require_incumbent_exit_at_start(snapshot, grant["nonce"], {"Exit": jobs[incumbent][1]})
         if observe:
             assert f"second_slot_advice={deferred}" in status(second_job)
             assert "second_slot_advice" in record(second_job)["audit"]
