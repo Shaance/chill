@@ -86,6 +86,9 @@ jobs:
           python3 -B design/code-proof/release_faults.py target/debug/chill
           python3 -B design/code-proof/launch_windows.py target/debug/chill
           python3 -B design/code-proof/linux_group_progress.py target/debug/chill
+      - name: Check the paging operand reported for a keyed second-slot observation
+        working-directory: .
+        run: sh design/code-proof/keyed-advice-control.sh
       - name: Verify the induction and its negative control
         run: |
           python3 -m venv "$RUNNER_TEMP/solver"
