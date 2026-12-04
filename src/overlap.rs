@@ -13,11 +13,8 @@ use std::{
 use serde::Deserialize;
 
 use crate::{
-    host_memory::{
-        ClockStamp, CpuTicks, Level, Resources,
-        paging::{PagingTracker, Window},
-    },
-    protocol::{Invocation, OverlapWaitReason},
+    host_memory::{ClockStamp, CpuTicks, Level, Resources, paging::PagingTracker},
+    protocol::{CpuComparison, Invocation, OverlapWaitReason, PagingComparison, SecondSlotInputs},
 };
 
 const MAX_SEARCH_ENTRIES: usize = 64;
@@ -173,7 +170,20 @@ impl Overlap {
             .checked_add(candidate.scratch_bytes.get())
     }
 
-    pub fn check_host(&mut self, resources: Resources) -> Result<(), OverlapWaitReason> {
+    pub fn check_host(
+        &mut self,
+        resources: Resources,
+    ) -> (Result<(), OverlapWaitReason>, SecondSlotInputs) {
+        let mut inputs = SecondSlotInputs::default();
+        let decision = self.compare_host(resources, &mut inputs);
+        (decision, inputs)
+    }
+
+    fn compare_host(
+        &mut self,
+        resources: Resources,
+        inputs: &mut SecondSlotInputs,
+    ) -> Result<(), OverlapWaitReason> {
         use OverlapWaitReason::*;
         let sample = resources.memory;
         let level = sample.clock.ok().and(sample.level);
@@ -190,28 +200,42 @@ impl Overlap {
         if u128::from(window.interval_us) < PROBE_INTERVAL.as_micros() {
             return Err(HostEvidenceUnavailable);
         }
-        if !self.paging_fits(&window) {
+        let reserve = self.policy.reserve();
+        let paging = PagingComparison {
+            interval_us: window.interval_us,
+            page_bytes: window.page_bytes,
+            swap_in_pages: window.swap_in_pages,
+            swap_out_pages: window.swap_out_pages,
+            max_swap_in_bytes_per_sec: reserve.max_swap_in_bytes_per_sec,
+            max_swap_out_bytes_per_sec: reserve.max_swap_out_bytes_per_sec,
+        };
+        inputs.paging = Some(paging);
+        if !paging_fits(paging) {
             return Err(Paging);
         }
         let cpu = cpu
             .filter(|cpu| cpu.start == window.start)
             .ok_or(CpuEvidenceUnavailable)?;
-        let idle_reserve = u64::from(self.policy.reserve().min_cpu_idle_basis_points.get());
-        if cpu.idle * BASIS_POINTS < cpu.total * idle_reserve {
+        let cpu = CpuComparison {
+            idle_ticks: cpu.idle,
+            total_ticks: cpu.total,
+            min_idle_basis_points: reserve.min_cpu_idle_basis_points.get(),
+        };
+        inputs.cpu = Some(cpu);
+        if cpu.idle_ticks * BASIS_POINTS < cpu.total_ticks * u64::from(cpu.min_idle_basis_points) {
             return Err(CpuHeadroom);
         }
         Ok(())
     }
+}
 
-    fn paging_fits(&self, window: &Window) -> bool {
-        let reserve = self.policy.reserve();
-        let fits = |pages, limit| {
-            u128::from(pages) * u128::from(window.page_bytes) * 1_000_000
-                <= u128::from(limit) * u128::from(window.interval_us)
-        };
-        fits(window.swap_in_pages, reserve.max_swap_in_bytes_per_sec)
-            && fits(window.swap_out_pages, reserve.max_swap_out_bytes_per_sec)
-    }
+fn paging_fits(paging: PagingComparison) -> bool {
+    let fits = |pages, limit| {
+        u128::from(pages) * u128::from(paging.page_bytes) * 1_000_000
+            <= u128::from(limit) * u128::from(paging.interval_us)
+    };
+    fits(paging.swap_in_pages, paging.max_swap_in_bytes_per_sec)
+        && fits(paging.swap_out_pages, paging.max_swap_out_bytes_per_sec)
 }
 
 impl Classifier {
@@ -513,14 +537,14 @@ mod tests {
             "check":{"memory_bytes":1,"scratch_bytes":1},
             "profile":{"server":{
                 "memory_budget_bytes":3,"margin_bytes":1,
-                "min_cpu_idle_basis_points":5000,
+                "min_cpu_idle_basis_points":9500,
                 "max_swap_in_bytes_per_sec":0,"max_swap_out_bytes_per_sec":0
             }}
         }"#,
         )
         .unwrap();
         let mut overlap = Overlap::new(policy);
-        let capture = |awake, continuous, ticks| Resources {
+        let capture = |awake, continuous, idle, active, out_pages| Resources {
             memory: Sample {
                 level: Some(Level::Normal),
                 clock: Ok(ClockStamp::from_micros(awake, continuous)),
@@ -528,27 +552,60 @@ mod tests {
                 swap: Some(SwapCounters {
                     page_bytes: 4096,
                     in_pages: 7,
-                    out_pages: 7,
+                    out_pages,
                 }),
             },
-            cpu: Some(CpuTicks([ticks, ticks / 10, 0, 0])),
+            cpu: Some(CpuTicks([idle, active, 0, 0])),
         };
         use OverlapWaitReason::HostEvidenceUnavailable;
         assert_eq!(
-            overlap.check_host(capture(1_000_000, 1_000_000, 100)),
-            Err(HostEvidenceUnavailable)
+            overlap.check_host(capture(1_000_000, 1_000_000, 100, 5, 7)),
+            (Err(HostEvidenceUnavailable), SecondSlotInputs::default())
         );
         assert_eq!(
-            overlap.check_host(capture(2_000_000, 2_000_000, 200)),
+            overlap.check_host(capture(2_000_000, 2_000_000, 200, 10, 7)),
+            (
+                Ok(()),
+                SecondSlotInputs {
+                    paging: Some(PagingComparison {
+                        interval_us: 1_000_000,
+                        page_bytes: 4096,
+                        swap_in_pages: 0,
+                        swap_out_pages: 0,
+                        max_swap_in_bytes_per_sec: 0,
+                        max_swap_out_bytes_per_sec: 0,
+                    }),
+                    cpu: Some(CpuComparison {
+                        idle_ticks: 100,
+                        total_ticks: 105,
+                        min_idle_basis_points: 9500,
+                    }),
+                },
+            )
+        );
+        assert_eq!(
+            overlap.check_host(capture(3_000_000, 8_000_000, 300, 15, 7)),
+            (Err(HostEvidenceUnavailable), SecondSlotInputs::default())
+        );
+        assert_eq!(
+            overlap
+                .check_host(capture(4_000_000, 9_000_000, 400, 20, 7))
+                .0,
             Ok(())
         );
+        let (decision, inputs) = overlap.check_host(capture(5_000_000, 10_000_000, 500, 25, 8));
+        assert_eq!(decision, Err(OverlapWaitReason::Paging));
+        assert_eq!(inputs.paging.unwrap().swap_out_pages, 1);
+        assert_eq!(inputs.cpu, None);
+        let (decision, inputs) = overlap.check_host(capture(6_000_000, 11_000_000, 1_449, 76, 8));
+        assert_eq!(decision, Err(OverlapWaitReason::CpuHeadroom));
         assert_eq!(
-            overlap.check_host(capture(3_000_000, 8_000_000, 300)),
-            Err(HostEvidenceUnavailable)
-        );
-        assert_eq!(
-            overlap.check_host(capture(4_000_000, 9_000_000, 400)),
-            Ok(())
+            inputs.cpu,
+            Some(CpuComparison {
+                idle_ticks: 949,
+                total_ticks: 1_000,
+                min_idle_basis_points: 9500
+            })
         );
     }
 

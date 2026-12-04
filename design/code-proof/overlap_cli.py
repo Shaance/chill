@@ -38,10 +38,14 @@ FIXTURE_CAPTURE = """pub fn read_resources() -> Resources {
                 continuous_after: nanos,
                 timebase: Timebase { numer: 1, denom: 1 },
             }),
-            sampled_unix_ms: now_ms(),
-            swap: Some(SwapCounters { page_bytes: 4096, in_pages: 100, out_pages: 0 }),
+            sampled_unix_ms: 1_000 + u64::from(tick),
+            swap: Some(SwapCounters {
+                page_bytes: 4096,
+                in_pages: u64::from(100 + 3 * tick - (tick % 2)),
+                out_pages: if tick >= 2 && std::path::Path::new("pulse-paging").is_file() { 1 } else { 0 },
+            }),
         },
-        cpu: Some(CpuTicks([100 * tick, 10 * tick, 0, 0])),
+        cpu: Some(CpuTicks([(100 + tick) * tick, 10 * tick, 0, 0])),
     }
 }"""
 PATH_INSPECTION = """fn inspect_search_path(path: &Path) -> io::Result<fs::Metadata> {
@@ -96,6 +100,32 @@ def require_incumbent_exit_at_start(snapshot, nonce, outcome):
     ), "successor entered before the original surviving incumbent's exit was adopted"
 
 
+def require_compared_inputs(reading, min_idle, *, paging_denied=False):
+    fields = dict(field.split("=", 1) for field in reading.split() if "=" in field)
+    tick = int(fields["advice_checked_at_ms"]) - 1000
+    assert tick >= 2, reading
+    # Independently derive the between-capture deltas from the capture number
+    # on this specific answer. An adjacent capture uses different operands.
+    idle = 99 + 2 * tick
+    expected = {
+        "advice_paging_window_us": 1_000_000,
+        "advice_paging_page_bytes": 4096,
+        "advice_swap_in_pages": 2 if tick % 2 else 4,
+        "advice_swap_out_pages": int(paging_denied),
+        "advice_max_swap_in_bytes_per_sec": 16384,
+        "advice_max_swap_out_bytes_per_sec": 0,
+    }
+    if paging_denied:
+        assert tick == 2, reading
+        assert fields.get("advice_cpu") == "not_compared", reading
+        assert "advice_cpu_idle_ticks" not in fields, reading
+    else:
+        expected.update(advice_cpu_idle_ticks=idle, advice_cpu_total_ticks=idle + 10,
+                        advice_min_cpu_idle_basis_points=min_idle)
+    for name, value in expected.items():
+        assert fields.get(name) == str(value), (name, value, reading)
+
+
 def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=False,
           stall=False, first_job=A, unsupported_option=False, observe=False,
           restart_observe=False):
@@ -116,6 +146,8 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
         shadow.chmod(0o700)
     if observe and deferred == "pressure":
         (root / "warn-pressure").touch()
+    if observe and deferred == "paging":
+        (root / "pulse-paging").touch()
     scratch = (2**64 - 2) // 2 if observe and deferred == "disk_below_floor" else 1
     policy = {
         "volume_floor": [{"path": str(root), "min_free_bytes": 1}],
@@ -128,7 +160,7 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
                 "memory_budget_bytes": budget,
                 "margin_bytes": 50,
                 "min_cpu_idle_basis_points": min_idle,
-                "max_swap_in_bytes_per_sec": 0,
+                "max_swap_in_bytes_per_sec": 16384,
                 "max_swap_out_bytes_per_sec": 0,
             }},
         },
@@ -285,26 +317,36 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
         first = record(first_job)
         if deferred is not None:
             label = "second_slot_advice" if observe else "overlap_wait"
-            until(lambda: f"{label}={deferred}" in status(second_job), "expected profile decision not observed", 8)
+            reading = ""
+
+            def expected_decision():
+                nonlocal reading
+                reading = status(second_job)
+                return f"{label}={deferred}" in reading
+
+            until(expected_decision, "expected profile decision not observed", 8)
             second = record(second_job)
             assert first["phase"] == "Granted" and "paired_grant" not in first
             problem = "observe mode consumed a second grant" if observe else "deferred contender acquired a grant"
             assert second["phase"] == "Queued" and "nonce" not in second, problem
             assert not (root / jobs[second_job][0] / "starts").exists() and ready(first_job)
             if observe:
-                reading = status(second_job)
-                assert "advice_checked_at_ms=" in reading and "admission_wait=" not in reading
-                assert "second_slot_advice" not in second["audit"]
-                if deferred in ("eligible", "pressure"):
-                    expected_pressure = "normal" if deferred == "eligible" else "warning"
+                assert "advice_checked_at_ms=" in reading
+                assert "admission_wait=" not in reading and "overlap_wait=" not in reading
+                assert "second_slot_advice" not in second["audit"], "an observation wrote a queued row"
+                if deferred in ("eligible", "paging", "pressure"):
+                    expected_pressure = "warning" if deferred == "pressure" else "normal"
                     assert f"advice_pressure={expected_pressure}" in reading
                 else:
                     assert "advice_pressure=" not in reading
-            if observe:
-                reported = status(second_job)
-                assert "advice_checked_at_ms=" in reported
-                assert "admission_wait=" not in reported and "overlap_wait=" not in reported
-                assert "second_slot_advice" not in second["audit"], "an observation wrote a queued row"
+                if deferred in ("eligible", "paging"):
+                    require_compared_inputs(reading, min_idle, paging_denied=deferred == "paging")
+                else:
+                    assert "advice_paging=not_compared" in reading and "advice_cpu=not_compared" in reading
+                if deferred == "paging":
+                    until(lambda: "second_slot_advice=eligible" in status(second_job),
+                          "expected a fresh fitting comparison after paging cleared", 8)
+                    ungranted(second_job, "Queued")
         else:
             second = record(second_job)
 
@@ -379,8 +421,13 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
             snapshot = root / jobs[started][0] / "incumbent-at-start.json"
             require_incumbent_exit_at_start(snapshot, grant["nonce"], {"Exit": jobs[incumbent][1]})
         if observe:
-            assert f"second_slot_advice={deferred}" in status(second_job)
-            assert "second_slot_advice" in record(second_job)["audit"]
+            retained = status(second_job)
+            expected_retained = "eligible" if deferred == "paging" else deferred
+            assert f"second_slot_advice={expected_retained}" in retained
+            audit = record(second_job)["audit"]["second_slot_advice"]
+            assert f"advice_checked_at_ms={audit['checked_at_ms']}" in retained
+            if expected_retained == "eligible":
+                require_compared_inputs(retained, min_idle)
         until(lambda: not list(root.glob("o-*")), "terminal attempt owner socket retained", 8)
     except BaseException as error:
         original = error
@@ -389,7 +436,7 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
         gates = [root / "lookup-continue", *(root / label / "go" for label, _ in jobs.values())]
         cleanup(root, gates, clients, daemon, original, command=command)
     if observe:
-        source = "injected host reading" if deferred in ("eligible", "pressure") else "before host probe"
+        source = "injected host reading" if deferred in ("eligible", "paging", "pressure") else "before host probe"
         print(f"PASS {root.name}: advice={deferred} ({source}), one grant during contention, contender ran once after release")
     elif restart_observe:
         print(f"PASS {root.name}: original grants replayed, old queue abandoned, fresh first grant after both settled")
@@ -424,7 +471,7 @@ def main():
               deferred="candidate_unclassified", stall=True)
         drill(binary, root / "unsupported-option", "server", TEST_BUDGET_SERVER, 5000,
               deferred="candidate_unclassified", unsupported_option=True)
-        for decision in ("eligible", "pressure", "disk_below_floor", "candidate_unclassified"):
+        for decision in ("eligible", "paging", "pressure", "disk_below_floor", "candidate_unclassified"):
             drill(binary, root / f"observe-{decision}", "server", TEST_BUDGET_SERVER, 5000,
                   deferred=decision, observe=True, unsupported_option=decision == "candidate_unclassified")
         drill(binary, root / "restart-grant-to-observe", "server", TEST_BUDGET_SERVER, 5000,

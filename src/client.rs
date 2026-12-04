@@ -226,6 +226,31 @@ pub fn observe(root: &Path, args: &[OsString], waiting: bool) -> io::Result<i32>
                 if let Some(pressure) = advice.pressure {
                     print!(" advice_pressure={}", pressure.label());
                 }
+                if let Some(inputs) = advice.inputs {
+                    if let Some(paging) = inputs.paging {
+                        print!(
+                            " advice_paging_window_us={} advice_paging_page_bytes={} advice_swap_in_pages={} advice_swap_out_pages={} advice_max_swap_in_bytes_per_sec={} advice_max_swap_out_bytes_per_sec={}",
+                            paging.interval_us,
+                            paging.page_bytes,
+                            paging.swap_in_pages,
+                            paging.swap_out_pages,
+                            paging.max_swap_in_bytes_per_sec,
+                            paging.max_swap_out_bytes_per_sec,
+                        );
+                    } else {
+                        print!(" advice_paging=not_compared");
+                    }
+                    if let Some(cpu) = inputs.cpu {
+                        print!(
+                            " advice_cpu_idle_ticks={} advice_cpu_total_ticks={} advice_min_cpu_idle_basis_points={}",
+                            cpu.idle_ticks, cpu.total_ticks, cpu.min_idle_basis_points,
+                        );
+                    } else {
+                        print!(" advice_cpu=not_compared");
+                    }
+                } else {
+                    print!(" advice_inputs=not_recorded");
+                }
             }
         }
         if let Some(wait) = admission_wait {

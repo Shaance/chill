@@ -21,8 +21,8 @@ use crate::{
     protocol::{
         Admission, AdmissionWait, AdmissionWaitReason, Audit, Capture, Invocation, OverlapWait,
         OverlapWaitReason, Owner, Phase, Pressure, RecentJob, RecentStatus, Recovery, Release,
-        ReleaseOrigin, Reply, Request, SecondSlotAdvice, SecondSlotCheck, Status, WorkloadHistory,
-        check_id,
+        ReleaseOrigin, Reply, Request, SecondSlotAdvice, SecondSlotCheck, SecondSlotInputs, Status,
+        WorkloadHistory, check_id,
     },
     recovery::BootEvidence,
     storage::{GrantSlot, PairedGrant, Record, Storage, random},
@@ -71,11 +71,17 @@ enum LaunchPlan {
     Reserved(Classified),
 }
 
+#[derive(Clone, Copy)]
+struct HostComparison {
+    sample: host_memory::Sample,
+    inputs: SecondSlotInputs,
+}
+
 enum GrantCheck {
-    Ready(LaunchPlan, Option<host_memory::Sample>),
+    Ready(LaunchPlan, Option<HostComparison>),
     Disk,
     KeepPrevious,
-    Defer(OverlapWaitReason, Option<host_memory::Sample>),
+    Defer(OverlapWaitReason, Option<HostComparison>),
 }
 
 impl GrantCheck {
@@ -85,7 +91,11 @@ impl GrantCheck {
         previous: Option<SecondSlotAdvice>,
     ) -> Option<SecondSlotAdvice> {
         let (check, checked_at_ms, sample) = match *self {
-            Self::Ready(_, sample) => (SecondSlotCheck::Eligible, sample?.sampled_unix_ms, sample),
+            Self::Ready(_, sample) => (
+                SecondSlotCheck::Eligible,
+                sample?.sample.sampled_unix_ms,
+                sample,
+            ),
             Self::Defer(reason, sample) => {
                 let check = SecondSlotCheck::Deferred { reason };
                 if sample.is_none() && previous.is_some_and(|prior| prior.check == check) {
@@ -93,7 +103,7 @@ impl GrantCheck {
                 }
                 (
                     check,
-                    sample.map_or_else(now_ms, |sample| sample.sampled_unix_ms),
+                    sample.map_or_else(now_ms, |host| host.sample.sampled_unix_ms),
                     sample,
                 )
             }
@@ -110,12 +120,13 @@ impl GrantCheck {
         Some(SecondSlotAdvice {
             check,
             checked_at_ms,
-            pressure: sample.map(|sample| match sample.clock.ok().and(sample.level) {
+            pressure: sample.map(|host| match host.sample.clock.ok().and(host.sample.level) {
                 Some(host_memory::Level::Normal) => Pressure::Normal,
                 Some(host_memory::Level::Warning) => Pressure::Warning,
                 Some(host_memory::Level::Critical) => Pressure::Critical,
                 None => Pressure::Unavailable,
             }),
+            inputs: Some(sample.map_or_else(Default::default, |host| host.inputs)),
         })
     }
 }
@@ -909,7 +920,7 @@ impl Scheduler {
                             holder_id.clone(),
                             OverlapWait {
                                 checked_at_ms: sample
-                                    .map_or_else(now_ms, |sample| sample.sampled_unix_ms),
+                                    .map_or_else(now_ms, |host| host.sample.sampled_unix_ms),
                                 reason,
                             },
                         ));
@@ -1022,12 +1033,16 @@ impl Scheduler {
                     return GrantCheck::Disk;
                 }
                 let sample = read_host();
-                match overlap.check_host(sample) {
-                    Ok(()) => GrantCheck::Ready(
-                        LaunchPlan::Reserved(candidate.clone()),
-                        Some(sample.memory),
-                    ),
-                    Err(reason) => GrantCheck::Defer(reason, Some(sample.memory)),
+                let (decision, inputs) = overlap.check_host(sample);
+                let host = HostComparison {
+                    sample: sample.memory,
+                    inputs,
+                };
+                match decision {
+                    Ok(()) => {
+                        GrantCheck::Ready(LaunchPlan::Reserved(candidate.clone()), Some(host))
+                    }
+                    Err(reason) => GrantCheck::Defer(reason, Some(host)),
                 }
             }
             (_, _) if disk.allows(&head.id, 0) => {
@@ -1404,18 +1419,31 @@ mod tests {
             }
         });
         let path = root.path().join(format!("{id}.json"));
-        for (advice, expected) in [
+        for (advice, expected, inputs_recorded) in [
             (
                 r#"{"check":{"decision":"eligible"},"checked_at_ms":11}"#,
                 Some(11),
+                false,
+            ),
+            (
+                r#"{"check":{"decision":"eligible"},"checked_at_ms":12,"inputs":{}}"#,
+                Some(12),
+                true,
+            ),
+            (
+                r#"{"check":{"decision":"eligible"},"checked_at_ms":13,"inputs":{"cpu":{"idle_ticks":1e9999}}}"#,
+                Some(13),
+                false,
             ),
             (
                 r#"{"check":{"decision":"unrecognized"},"checked_at_ms":1}"#,
                 None,
+                false,
             ),
             (
                 r#"{"check":{"decision":"eligible"},"checked_at_ms":1e9999}"#,
                 None,
+                false,
             ),
         ] {
             fs::write(
@@ -1431,6 +1459,13 @@ mod tests {
             assert_eq!(
                 audit.second_slot_advice.map(|advice| advice.checked_at_ms),
                 expected
+            );
+            assert_eq!(
+                audit
+                    .second_slot_advice
+                    .and_then(|advice| advice.inputs)
+                    .is_some(),
+                inputs_recorded
             );
         }
         let mut invalid_core = row;

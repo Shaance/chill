@@ -287,7 +287,7 @@ pub struct Audit {
     pub observed_memory: Option<ObservedMemory>,
     #[serde(
         default,
-        deserialize_with = "optional_second_slot_advice",
+        deserialize_with = "optional_diagnostic",
         skip_serializing_if = "Option::is_none"
     )]
     pub second_slot_advice: Option<SecondSlotAdvice>,
@@ -379,14 +379,45 @@ pub struct SecondSlotAdvice {
     pub checked_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressure: Option<Pressure>,
+    #[serde(
+        default,
+        deserialize_with = "optional_diagnostic",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub inputs: Option<SecondSlotInputs>,
 }
 
-fn optional_second_slot_advice<'de, D: serde::Deserializer<'de>>(
+fn optional_diagnostic<'de, D: serde::Deserializer<'de>, T: DeserializeOwned>(
     input: D,
-) -> Result<Option<SecondSlotAdvice>, D::Error> {
+) -> Result<Option<T>, D::Error> {
     // Advisory history must not make the authoritative attempt row unreadable.
     let raw = Option::<Box<serde_json::value::RawValue>>::deserialize(input)?;
     Ok(raw.and_then(|raw| serde_json::from_str(raw.get()).ok()))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecondSlotInputs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paging: Option<PagingComparison>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<CpuComparison>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagingComparison {
+    pub interval_us: u64,
+    pub page_bytes: u32,
+    pub swap_in_pages: u64,
+    pub swap_out_pages: u64,
+    pub max_swap_in_bytes_per_sec: u64,
+    pub max_swap_out_bytes_per_sec: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuComparison {
+    pub idle_ticks: u64,
+    pub total_ticks: u64,
+    pub min_idle_basis_points: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

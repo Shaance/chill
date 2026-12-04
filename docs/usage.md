@@ -265,6 +265,15 @@ to allow the experimental second grant. When work contends for the slot,
 keyed `chill status` can show `second_slot_advice` and `advice_checked_at_ms`.
 `advice_pressure` appears when the check reached the host probe. A failed
 or unsupported reading appears as unavailable.
+`advice_paging_window_us`, `advice_paging_page_bytes`, and the two swap
+page deltas describe the measured window. To get bytes per second, multiply
+the page delta by the page size and divide by the window in seconds.
+The `advice_max_swap_*_bytes_per_sec` fields are the configured limits.
+For CPU, the recorded idle and total tick counts give the exact fraction.
+The configured minimum is `advice_min_cpu_idle_basis_points` divided by
+10,000. `not_compared` means the decision has no operands for that check.
+Use the decision reason to tell which check stopped the evaluation.
+Older advice without these inputs shows `advice_inputs=not_recorded`.
 `eligible` means the profile would permit a second launch at that check.
 The contender stays queued until the existing job settles. A disk reason
 here describes the two-job check, and a fresh serial disk check still governs
