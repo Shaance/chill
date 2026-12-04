@@ -13,9 +13,9 @@ use crate::{
     execution::now_ms,
     protocol::{
         Admission, AdmissionPreview, AdmissionWaitReason, Capture, HistoryMeasurement, Invocation,
-        ObservedMemory, Outcome, Owner, Paging, Pressure, PreviewVerdict, RecentStatus, Recovery,
-        Release, ReleaseOrigin, Reply, Request, Status, TermAttempt, WorkloadHistory, check_id,
-        read_frame, send_frame,
+        ObservedMemory, Outcome, Owner, Paging, PreviewVerdict, RecentStatus, Recovery, Release,
+        ReleaseOrigin, Reply, Request, SecondSlotCheck, Status, TermAttempt, WorkloadHistory,
+        check_id, read_frame, send_frame,
     },
     server::{SOCKET, TIMEOUT},
     storage::{private_dir, random},
@@ -209,8 +209,23 @@ pub fn observe(root: &Path, args: &[OsString], waiting: bool) -> io::Result<i32>
             }
             if let Some(preview) = audit.admission_preview {
                 print_admission_preview(preview);
-            } else {
+            } else if audit.second_slot_advice.is_none() {
                 print!(" preview=unrecorded");
+            }
+            if let Some(advice) = audit.second_slot_advice {
+                let result = match advice.check {
+                    SecondSlotCheck::Eligible => "eligible",
+                    SecondSlotCheck::Deferred { reason } => reason.label(),
+                    SecondSlotCheck::DiskBelowFloor => "disk_below_floor",
+                    SecondSlotCheck::DiskUnavailable => "disk_unavailable",
+                };
+                print!(
+                    " second_slot_advice={result} advice_checked_at_ms={}",
+                    advice.checked_at_ms
+                );
+                if let Some(pressure) = advice.pressure {
+                    print!(" advice_pressure={}", pressure.label());
+                }
             }
         }
         if let Some(wait) = admission_wait {
@@ -273,12 +288,7 @@ fn print_admission_preview(preview: AdmissionPreview) {
         PreviewVerdict::Defer => "defer",
         PreviewVerdict::InsufficientEvidence => "insufficient-evidence",
     };
-    let pressure = match preview.pressure {
-        Pressure::Normal => "normal",
-        Pressure::Warning => "warning",
-        Pressure::Critical => "critical",
-        Pressure::Unavailable => "unavailable",
-    };
+    let pressure = preview.pressure.label();
     let paging = match preview.paging {
         Paging::Unavailable => "unavailable",
         Paging::NoBaseline => "no-baseline",

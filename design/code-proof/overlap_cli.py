@@ -26,7 +26,11 @@ FIXTURE_CAPTURE = """pub fn read_resources() -> Resources {
     let nanos = u64::from(tick) * 1_000_000_000;
     Resources {
         memory: Sample {
-            level: Some(Level::Normal),
+            level: Some(if std::path::Path::new("warn-pressure").is_file() {
+                Level::Warning
+            } else {
+                Level::Normal
+            }),
             clock: Ok(ClockStamp {
                 awake_ticks: nanos,
                 continuous_before: nanos,
@@ -79,7 +83,7 @@ exit {exit_code}
 
 
 def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=False,
-          stall=False, first_job=A, unsupported_option=False):
+          stall=False, first_job=A, unsupported_option=False, observe=False):
     root.mkdir(mode=0o700)
     search = root / "bin"
     search.mkdir()
@@ -95,12 +99,15 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
         shadow = blocked_prefix / "cargo"
         shadow.write_text('#!/bin/sh\nexec /bin/sh "$@"\n')
         shadow.chmod(0o700)
-    (root / "admission-policy").write_text(json.dumps({
+    if observe and deferred == "pressure":
+        (root / "warn-pressure").touch()
+    scratch = (2**64 - 2) // 2 if observe and deferred == "disk_below_floor" else 1
+    policy = {
         "volume_floor": [{"path": str(root), "min_free_bytes": 1}],
         "overlap": {
             "cargo": str(cargo),
             "max_jobs": 2,
-            "build": {"memory_bytes": 100, "scratch_bytes": 1},
+            "build": {"memory_bytes": 100, "scratch_bytes": scratch},
             "check": {"memory_bytes": 100, "scratch_bytes": 1},
             "profile": {profile: {
                 "memory_budget_bytes": budget,
@@ -110,7 +117,10 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
                 "max_swap_out_bytes_per_sec": 0,
             }},
         },
-    }))
+    }
+    if observe:
+        policy["overlap"]["mode"] = "observe"
+    (root / "admission-policy").write_text(json.dumps(policy))
     jobs = {A: ("a", 7), B: ("b", 9)}
     if stall:
         jobs[C] = ("c", 11)
@@ -236,11 +246,27 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
 
         first = record(first_job)
         if deferred is not None:
-            until(lambda: f"overlap_wait={deferred}" in status(second_job), "expected denial not observed", 8)
+            label = "second_slot_advice" if observe else "overlap_wait"
+            until(lambda: f"{label}={deferred}" in status(second_job), "expected profile decision not observed", 8)
             second = record(second_job)
             assert first["phase"] == "Granted" and "paired_grant" not in first
-            assert second["phase"] == "Queued" and "nonce" not in second
+            problem = "observe mode consumed a second grant" if observe else "deferred contender acquired a grant"
+            assert second["phase"] == "Queued" and "nonce" not in second, problem
             assert not (root / jobs[second_job][0] / "starts").exists() and ready(first_job)
+            if observe:
+                reading = status(second_job)
+                assert "advice_checked_at_ms=" in reading and "admission_wait=" not in reading
+                assert "second_slot_advice" not in second["audit"]
+                if deferred in ("eligible", "pressure"):
+                    expected_pressure = "normal" if deferred == "eligible" else "warning"
+                    assert f"advice_pressure={expected_pressure}" in reading
+                else:
+                    assert "advice_pressure=" not in reading
+            if observe:
+                reported = status(second_job)
+                assert "advice_checked_at_ms=" in reported
+                assert "admission_wait=" not in reported and "overlap_wait=" not in reported
+                assert "second_slot_advice" not in second["audit"], "an observation wrote a queued row"
         else:
             second = record(second_job)
 
@@ -252,6 +278,9 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
         open_gate(second_job)
         result(first_job, first)
         result(second_job, second)
+        if observe:
+            assert f"second_slot_advice={deferred}" in status(second_job)
+            assert "second_slot_advice" in record(second_job)["audit"]
         until(lambda: not list(root.glob("o-*")), "terminal attempt owner socket retained", 8)
     except BaseException as error:
         original = error
@@ -259,7 +288,11 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
     finally:
         gates = [root / "lookup-continue", *(root / label / "go" for label, _ in jobs.values())]
         cleanup(root, gates, clients, daemon, original, command=command)
-    print(f"PASS {root.name}: exact two results and scoped grant ordering")
+    if observe:
+        source = "injected host reading" if deferred in ("eligible", "pressure") else "before host probe"
+        print(f"PASS {root.name}: advice={deferred} ({source}), one grant during contention, contender ran once after release")
+    else:
+        print(f"PASS {root.name}: exact two results and scoped grant ordering")
 
 
 def main():
@@ -289,6 +322,9 @@ def main():
               deferred="candidate_unclassified", stall=True)
         drill(binary, root / "unsupported-option", "server", TEST_BUDGET_SERVER, 5000,
               deferred="candidate_unclassified", unsupported_option=True)
+        for decision in ("eligible", "pressure", "disk_below_floor", "candidate_unclassified"):
+            drill(binary, root / f"observe-{decision}", "server", TEST_BUDGET_SERVER, 5000,
+                  deferred=decision, observe=True, unsupported_option=decision == "candidate_unclassified")
     except BaseException:
         print(f"Retained overlap fixture for diagnosis: {root}", file=sys.stderr)
         raise

@@ -17,11 +17,12 @@ use crate::{
     },
     history::History,
     host_memory,
-    overlap::{Classified, Classifier, Overlap},
+    overlap::{Classified, Classifier, Mode, Overlap},
     protocol::{
-        Admission, Audit, Capture, Invocation, OverlapWait, OverlapWaitReason, Owner, Phase,
-        RecentJob, RecentStatus, Recovery, Release, ReleaseOrigin, Reply, Request, Status,
-        WorkloadHistory, check_id,
+        Admission, AdmissionWait, AdmissionWaitReason, Audit, Capture, Invocation, OverlapWait,
+        OverlapWaitReason, Owner, Phase, Pressure, RecentJob, RecentStatus, Recovery, Release,
+        ReleaseOrigin, Reply, Request, SecondSlotAdvice, SecondSlotCheck, Status, WorkloadHistory,
+        check_id,
     },
     recovery::BootEvidence,
     storage::{GrantSlot, PairedGrant, Record, Storage, random},
@@ -62,6 +63,7 @@ struct Queued {
     invocation: Invocation,
     caller: Option<Caller>,
     classified: Option<Classified>,
+    advice_holder: Option<String>,
 }
 
 enum LaunchPlan {
@@ -70,10 +72,52 @@ enum LaunchPlan {
 }
 
 enum GrantCheck {
-    Ready(LaunchPlan),
+    Ready(LaunchPlan, Option<host_memory::Sample>),
     Disk,
     KeepPrevious,
-    Defer(OverlapWaitReason, Option<u64>),
+    Defer(OverlapWaitReason, Option<host_memory::Sample>),
+}
+
+impl GrantCheck {
+    fn second_slot_advice(
+        &self,
+        disk: Option<&AdmissionWait>,
+        previous: Option<SecondSlotAdvice>,
+    ) -> Option<SecondSlotAdvice> {
+        let (check, checked_at_ms, sample) = match *self {
+            Self::Ready(_, sample) => (SecondSlotCheck::Eligible, sample?.sampled_unix_ms, sample),
+            Self::Defer(reason, sample) => {
+                let check = SecondSlotCheck::Deferred { reason };
+                if sample.is_none() && previous.is_some_and(|prior| prior.check == check) {
+                    return None;
+                }
+                (
+                    check,
+                    sample.map_or_else(now_ms, |sample| sample.sampled_unix_ms),
+                    sample,
+                )
+            }
+            Self::Disk => {
+                let wait = disk?;
+                let check = match &wait.reason {
+                    AdmissionWaitReason::BelowFloor { .. } => SecondSlotCheck::DiskBelowFloor,
+                    AdmissionWaitReason::Unknown => SecondSlotCheck::DiskUnavailable,
+                };
+                (check, wait.checked_at_ms, None)
+            }
+            Self::KeepPrevious => return None,
+        };
+        Some(SecondSlotAdvice {
+            check,
+            checked_at_ms,
+            pressure: sample.map(|sample| match sample.clock.ok().and(sample.level) {
+                Some(host_memory::Level::Normal) => Pressure::Normal,
+                Some(host_memory::Level::Warning) => Pressure::Warning,
+                Some(host_memory::Level::Critical) => Pressure::Critical,
+                None => Pressure::Unavailable,
+            }),
+        })
+    }
 }
 
 enum LateReceipt {
@@ -232,6 +276,10 @@ impl Scheduler {
 
     pub fn classifier(&self) -> Option<Classifier> {
         self.overlap.as_ref()?.classifier()
+    }
+
+    fn observes_second_slot(&self) -> bool {
+        self.overlap.as_ref().map(Overlap::mode) == Some(Mode::Observe)
     }
 
     fn handle(
@@ -434,7 +482,8 @@ impl Scheduler {
             }));
         }
         let slot_occupied = !self.holders.is_empty();
-        let (next_sampler, preview) = self.admission_preview.preview(slot_occupied, read_sample());
+        let preview = (!self.observes_second_slot())
+            .then(|| self.admission_preview.preview(slot_occupied, read_sample()));
         let record = Record {
             fingerprint,
             owner: caller
@@ -453,20 +502,24 @@ impl Scheduler {
                 granted_ms: None,
                 started_ms: None,
                 finished_ms: None,
-                admission_preview: Some(preview),
+                admission_preview: preview.as_ref().map(|(_, advice)| *advice),
                 observed_memory: None,
+                second_slot_advice: None,
             }),
         };
         self.storage
             .write(&id, &record)
             .map_err(|error| io::Error::other(format!("could not confirm acceptance: {error}")))?;
-        self.admission_preview = next_sampler;
+        if let Some((next_sampler, _)) = preview {
+            self.admission_preview = next_sampler;
+        }
         self.waiting.push_back(Queued {
             id,
             record,
             invocation,
             caller,
             classified,
+            advice_holder: None,
         });
         let job = self
             .waiting
@@ -558,7 +611,13 @@ impl Scheduler {
             Phase::Cancelled | Phase::Queued => {}
         }
         if let Some(index) = self.waiting.iter().position(|job| job.id == id) {
-            self.waiting.remove(index);
+            let queued = self.waiting.remove(index).expect("queued job found");
+            if let Some(audit) = record.audit.as_mut() {
+                audit.second_slot_advice = queued
+                    .record
+                    .audit
+                    .and_then(|audit| audit.second_slot_advice);
+            }
         }
         let finished = mark_finished(&mut record, Phase::Cancelled);
         // Failed writes can leave either phase on disk. Withhold confirmation until
@@ -711,6 +770,28 @@ impl Scheduler {
             Some([out, err]) => Some([out.metadata()?.len(), err.metadata()?.len()]),
             None => None,
         };
+        let mut audit = if cancellation_pending {
+            None
+        } else {
+            record.audit
+        };
+        if matches!(status, Status::Queued)
+            && let Some(audit) = audit.as_mut()
+        {
+            audit.second_slot_advice = self
+                .waiting
+                .front()
+                .filter(|head| {
+                    head.id == id
+                        && self.holders.len() == 1
+                        && head
+                            .advice_holder
+                            .as_ref()
+                            .is_some_and(|peer| self.holders.contains_key(peer))
+                        && self.blocking_offer().is_none()
+                })
+                .and_then(|head| head.record.audit?.second_slot_advice);
+        }
         Ok(Response {
             reply: Reply::Job {
                 status,
@@ -719,17 +800,15 @@ impl Scheduler {
                 owner: record.owner.clone(),
                 lengths,
                 recovery,
-                audit: if cancellation_pending {
-                    None
-                } else {
-                    record.audit
-                },
+                audit,
                 overlap_wait: if matches!(status, Status::Queued) {
                     self.overlap_wait_for(id)
                 } else {
                     None
                 },
-                admission_wait: if matches!(status, Status::Queued) {
+                admission_wait: if matches!(status, Status::Queued)
+                    && (!self.observes_second_slot() || self.holders.is_empty())
+                {
                     self.disk_admission.wait_for(id).cloned().map(Box::new)
                 } else {
                     None
@@ -762,12 +841,13 @@ impl Scheduler {
         for id in due {
             self.refresh_holder(&id, Control::Status)?;
         }
-        let capacity = if self.overlap.is_some() {
+        let observing_pair = self.observes_second_slot() && self.holders.len() == 1;
+        let capacity = if self.overlap.as_ref().map(Overlap::mode) == Some(Mode::Grant) {
             2
         } else {
             ADMISSION_CAPACITY
         };
-        if self.holders.len() >= capacity || self.blocking_offer().is_some() {
+        if (self.holders.len() >= capacity && !observing_pair) || self.blocking_offer().is_some() {
             self.disk_admission.clear();
             self.overlap_wait = None;
             return Ok(());
@@ -796,21 +876,40 @@ impl Scheduler {
                     error.raw_os_error().unwrap_or(libc::EIO),
                 )),
             };
+            if observing_pair && withdrawal.is_none() {
+                let (holder_id, _) = held.expect("serial advice requires exactly one holder");
+                let previous = (head.advice_holder.as_ref() == Some(holder_id))
+                    .then(|| head.record.audit.and_then(|audit| audit.second_slot_advice))
+                    .flatten();
+                if let Some(advice) =
+                    check.second_slot_advice(self.disk_admission.wait_for(&head.id), previous)
+                {
+                    let holder_id = holder_id.clone();
+                    let head = self.waiting.front_mut().expect("FIFO head just inspected");
+                    head.advice_holder = Some(holder_id);
+                    if let Some(audit) = head.record.audit.as_mut() {
+                        audit.second_slot_advice = Some(advice);
+                    }
+                }
+                // Advisory readiness ends here. Only the dispatch path can mint a permit.
+                return Ok(());
+            }
             let plan = match (check, withdrawal) {
-                (GrantCheck::Ready(plan), None) => Some(plan),
+                (GrantCheck::Ready(plan, _), None) => Some(plan),
                 (_, Some(_)) => None,
-                (GrantCheck::Defer(reason, sampled_at_ms), None) => {
+                (GrantCheck::Defer(reason, sample), None) => {
                     let (holder_id, _) = held.expect("an overlap denial requires a holder");
                     let previously_checked = self
                         .overlap_wait
                         .as_ref()
                         .is_some_and(|(_, _, wait)| wait.reason == reason);
-                    if sampled_at_ms.is_some() || !previously_checked {
+                    if sample.is_some() || !previously_checked {
                         self.overlap_wait = Some((
                             head.id.clone(),
                             holder_id.clone(),
                             OverlapWait {
-                                checked_at_ms: sampled_at_ms.unwrap_or_else(now_ms),
+                                checked_at_ms: sample
+                                    .map_or_else(now_ms, |sample| sample.sampled_unix_ms),
                                 reason,
                             },
                         ));
@@ -924,8 +1023,11 @@ impl Scheduler {
                 }
                 let sample = read_host();
                 match overlap.check_host(sample) {
-                    Ok(()) => GrantCheck::Ready(LaunchPlan::Reserved(candidate.clone())),
-                    Err(reason) => GrantCheck::Defer(reason, Some(sample.memory.sampled_unix_ms)),
+                    Ok(()) => GrantCheck::Ready(
+                        LaunchPlan::Reserved(candidate.clone()),
+                        Some(sample.memory),
+                    ),
+                    Err(reason) => GrantCheck::Defer(reason, Some(sample.memory)),
                 }
             }
             (_, _) if disk.allows(&head.id, 0) => {
@@ -933,7 +1035,7 @@ impl Scheduler {
                     .classified
                     .clone()
                     .map_or(LaunchPlan::Standard, LaunchPlan::Reserved);
-                GrantCheck::Ready(plan)
+                GrantCheck::Ready(plan, None)
             }
             _ => GrantCheck::Disk,
         }
@@ -1288,6 +1390,56 @@ mod tests {
     use std::{fs, os::unix::fs::PermissionsExt};
 
     #[test]
+    fn replay_preserves_the_core_when_optional_second_slot_advice_cannot_decode() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let id = "a".repeat(32);
+        let row = serde_json::json!({
+            "fingerprint": "fixture",
+            "phase": "Cancelled",
+            "audit": {
+                "slot_occupied": true, "submitted_ms": 1, "granted_ms": null,
+                "started_ms": null, "finished_ms": 2,
+                "second_slot_advice": "advice-placeholder",
+            }
+        });
+        let path = root.path().join(format!("{id}.json"));
+        for (advice, expected) in [
+            (
+                r#"{"check":{"decision":"eligible"},"checked_at_ms":11}"#,
+                Some(11),
+            ),
+            (
+                r#"{"check":{"decision":"unrecognized"},"checked_at_ms":1}"#,
+                None,
+            ),
+            (
+                r#"{"check":{"decision":"eligible"},"checked_at_ms":1e9999}"#,
+                None,
+            ),
+        ] {
+            fs::write(
+                &path,
+                row.to_string().replace("\"advice-placeholder\"", advice),
+            )
+            .unwrap();
+            let scheduler = Scheduler::replay(Storage::lock(root.path()).unwrap(), None).unwrap();
+            let record = scheduler.storage.read(&id).unwrap().unwrap();
+            assert!(matches!(record.phase, Phase::Cancelled));
+            let audit = record.audit.unwrap();
+            assert_eq!(audit.finished_ms, Some(2));
+            assert_eq!(
+                audit.second_slot_advice.map(|advice| advice.checked_at_ms),
+                expected
+            );
+        }
+        let mut invalid_core = row;
+        invalid_core["phase"] = serde_json::json!("unknown");
+        fs::write(path, invalid_core.to_string()).unwrap();
+        assert!(Scheduler::replay(Storage::lock(root.path()).unwrap(), None).is_err());
+    }
+
+    #[test]
     fn replay_keeps_both_slots_when_the_second_slot_outlives_its_peer() {
         let root = tempfile::tempdir().unwrap();
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -1539,6 +1691,7 @@ mod tests {
                     finished_ms: None,
                     admission_preview: None,
                     observed_memory: None,
+                    second_slot_advice: None,
                 }),
                 boot: None,
                 release: None,

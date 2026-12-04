@@ -50,6 +50,16 @@ pub struct Policy {
     max_jobs: NonZeroU32,
     build: Estimate,
     check: Estimate,
+    #[serde(default)]
+    mode: Mode,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Grant,
+    Observe,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -116,6 +126,10 @@ impl Overlap {
             next_probe: None,
             was_normal: false,
         }
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.policy.mode
     }
 
     pub fn classifier(&self) -> Option<Classifier> {

@@ -32,7 +32,9 @@ In a Cargo trial, Claude Code queued behind a terminal. Codex rejoined Claude’
 
 ## Choose how much work can overlap
 
-The queue owner chooses an `interactive` profile for use at the keyboard or a `server` profile for a dedicated build machine. Both use the limits the owner supplies. Give Cargo build and check their own memory and scratch-space estimates. Chill checks both jobs’ estimates against the memory budget and disk floors, along with current memory pressure and recent paging and CPU idle readings. [Disk setup](docs/usage.md#set-an-optional-disk-floor) · [Overlap setup](docs/usage.md#experimental-opt-in-for-overlapping-cargo-work)
+The queue owner chooses an `interactive` profile for use at the keyboard or a `server` profile for a dedicated build machine. Both use the limits the owner supplies. Give Cargo build and check their own memory and scratch-space estimates. Chill checks both jobs’ estimates against the memory budget and disk floors, along with current memory pressure and recent paging and CPU idle readings. [Disk setup](docs/usage.md#set-an-optional-disk-floor)
+
+For a serial trial, the queue owner can set `"mode": "observe"` under `overlap` to see which second launches the profile would allow while the queue stays serial. [Profile setup](docs/usage.md#experimental-opt-in-for-overlapping-cargo-work)
 
 Only direct `cargo build` or `cargo check` through the configured trusted driver, already using a supported `-j N` or `--jobs N`, can get the second slot. The preview also recognizes a single literal `--bin NAME` and `--target-dir ABS`. The owner covers output and cache volumes through declared disk floors. Keep the usual build command. Wrappers, commands without an explicit jobs limit, and unrecognized work still use the ordinary serial queue. If evidence or capacity is missing, the waiting build can report why through `status --key-file` while the current build continues.
 

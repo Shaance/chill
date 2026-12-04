@@ -149,6 +149,7 @@ fn launches_in_fixture_subprocess() {
             finished_ms: None,
             admission_preview: None,
             observed_memory: None,
+            second_slot_advice: None,
         }),
     };
     let permit = storage.grant(ID, &mut record, 1, None).unwrap();

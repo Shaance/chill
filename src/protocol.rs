@@ -219,6 +219,17 @@ pub enum Pressure {
     Unavailable,
 }
 
+impl Pressure {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Warning => "warning",
+            Self::Critical => "critical",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Paging {
@@ -274,6 +285,12 @@ pub struct Audit {
     pub admission_preview: Option<AdmissionPreview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_memory: Option<ObservedMemory>,
+    #[serde(
+        default,
+        deserialize_with = "optional_second_slot_advice",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub second_slot_advice: Option<SecondSlotAdvice>,
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
@@ -354,6 +371,31 @@ pub enum AdmissionWaitReason {
 pub struct OverlapWait {
     pub reason: OverlapWaitReason,
     pub checked_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecondSlotAdvice {
+    pub check: SecondSlotCheck,
+    pub checked_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<Pressure>,
+}
+
+fn optional_second_slot_advice<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<SecondSlotAdvice>, D::Error> {
+    // Advisory history must not make the authoritative attempt row unreadable.
+    let raw = Option::<Box<serde_json::value::RawValue>>::deserialize(input)?;
+    Ok(raw.and_then(|raw| serde_json::from_str(raw.get()).ok()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum SecondSlotCheck {
+    Eligible,
+    Deferred { reason: OverlapWaitReason },
+    DiskBelowFloor,
+    DiskUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

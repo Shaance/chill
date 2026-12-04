@@ -256,7 +256,20 @@ running jobs continue normally. The check does not reserve space.
 The optional `overlap` entry in `admission-policy` adds a resource reserve
 for one additional grant on macOS. Keep at least one `volume_floor` for
 responsive local paths. Omit `overlap` for the one-job queue. A valid pair
-recovered after removing the entry keeps its holds and drains before new grants.
+recovered after removing the entry or switching to observe keeps its holds
+and drains before new grants.
+
+Set `"mode": "observe"` inside `overlap` to evaluate the same configured
+profile while keeping one grant at a time. Omit `mode` or set it to `"grant"`
+to allow the experimental second grant. When work contends for the slot,
+keyed `chill status` can show `second_slot_advice` and `advice_checked_at_ms`.
+`advice_pressure` appears when the check reached the host probe. A failed
+or unsupported reading appears as unavailable.
+`eligible` means the profile would permit a second launch at that check.
+The contender stays queued until the existing job settles. A disk reason
+here describes the two-job check, and a fresh serial disk check still governs
+the next launch. Chill retains the latest comparison in the job's audit when
+it normally writes the next state. A restart before that write can lose it.
 
 For a fresh queue, [build Chill and create a local queue directory](#run-in-the-foreground)
 owned by you with mode `0700`. Save the policy as a regular file named
@@ -397,10 +410,13 @@ class. They do not change admission or the submission-time preview.
 
 ### Read the admission preview
 
-For newly accepted requests, `chill status ID` also shows the diagnostic preview
-taken at submission. `reason` records the actual slot at submission, and
+With no overlap policy or with `mode` set to `grant`, `chill status ID`
+also shows the diagnostic preview taken at submission. `reason` records
+the actual slot at submission, and
 `granted_ms` appears only after the existing FIFO scheduler grants the slot.
 Submitting the same key again retains its original observation.
+Observe mode evaluates the contending head while it is queued. The most
+recent comparison can subsequently be retained with that job.
 
 A request with the slot available shows `preview=not-applicable`. While the
 slot is occupied, warning, critical or an observed positive

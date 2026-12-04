@@ -216,8 +216,10 @@ mutations = {
     "M16": ("scheduler",
         b'        self.storage\n            .write(&id, &record)\n'
         b'            .map_err(|error| io::Error::other(format!("could not confirm acceptance: {error}")))?;\n'
-        b'        self.admission_preview = next_sampler;',
-        b'        self.admission_preview = next_sampler;\n'
+        b'        if let Some((next_sampler, _)) = preview {\n'
+        b'            self.admission_preview = next_sampler;\n        }',
+        b'        if let Some((next_sampler, _)) = preview {\n'
+        b'            self.admission_preview = next_sampler;\n        }\n'
         b'        self.storage\n            .write(&id, &record)\n'
         b'            .map_err(|error| io::Error::other(format!("could not confirm acceptance: {error}")))?;'),
 }

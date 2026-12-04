@@ -146,6 +146,7 @@ mod tests {
                 observed_memory: peak.map(|value| ObservedMemory::DarwinWait4LeaderMaxRss {
                     bytes: NonZeroU64::new(value).unwrap(),
                 }),
+                second_slot_advice: None,
             }),
             boot: None,
             release: None,
