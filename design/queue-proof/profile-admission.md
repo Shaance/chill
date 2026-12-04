@@ -45,7 +45,10 @@ grant after the reservations drain.
 The [native overlap fixture](../code-proof/overlap_cli.py) checks an eligible
 observe result and denial cases through the CLI. Its fitting case requires
 the contender to stay queued without a grant nonce, then run once after the
-incumbent settles. The [paired-release drill](../code-proof/pair_release_faults.py)
+incumbent settles. The `restart-grant-to-observe` arm requires the recovered
+incumbents to retain their grants and replay their original results, the
+old queued key to become abandoned, and a fresh successor to run once
+after both incumbents settle. The [paired-release drill](../code-proof/pair_release_faults.py)
 separately checks runtime recovery and rejects incorrect recorded grant
 links. The model's third-grant mutant tests an illegal grant against a
 recovered pair. The model does not verify advice rendering, receipt bytes,
