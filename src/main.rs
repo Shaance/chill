@@ -1,5 +1,6 @@
 mod caller;
 mod client;
+mod disk_admission;
 mod execution;
 mod history;
 mod host_memory;

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     io::{self, BufRead, Read, Write},
+    num::NonZeroU64,
     os::unix::net::UnixStream,
 };
 
@@ -255,6 +256,22 @@ pub enum Recovery {
     Released(Release),
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AdmissionWait {
+    pub path: String,
+    pub floor_bytes: NonZeroU64,
+    pub checked_at_ms: u64,
+    #[serde(flatten)]
+    pub reason: AdmissionWaitReason,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum AdmissionWaitReason {
+    BelowFloor { free_bytes: u64 },
+    Unknown,
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
     ConfirmCaller(String),
@@ -272,6 +289,8 @@ pub enum Reply {
         audit: Option<Audit>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recovery: Option<Recovery>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admission_wait: Option<Box<AdmissionWait>>,
     },
     StaleRelease,
     Error(String),
@@ -351,4 +370,29 @@ pub fn socket_option<T>(
         return Err(io::Error::other("unexpected socket credential size"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn job_reply_omits_missing_disk_wait_and_unknown_free_bytes() {
+        let mut frame = json!({"Job": {
+            "status": "Queued", "owner": null, "lengths": null, "audit": null
+        }});
+        let reply: Reply = serde_json::from_value(frame.clone()).unwrap();
+        assert_eq!(serde_json::to_value(reply).unwrap(), frame);
+        frame["Job"]["admission_wait"] = json!({
+            "reason": "unknown", "path": "/build-volume", "floor_bytes": 1,
+            "checked_at_ms": 12
+        });
+        let reply: Reply = serde_json::from_value(frame.clone()).unwrap();
+        assert_eq!(serde_json::to_value(reply).unwrap(), frame);
+        frame["Job"]["admission_wait"]["reason"] = json!("below_floor");
+        frame["Job"]["admission_wait"]["free_bytes"] = json!(0);
+        let reply: Reply = serde_json::from_value(frame.clone()).unwrap();
+        assert_eq!(serde_json::to_value(reply).unwrap(), frame);
+    }
 }
