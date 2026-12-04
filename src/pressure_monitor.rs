@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::host_memory::{CaptureError, ClockStamp, Level, Sample, SwapCounters};
 
+pub mod incident;
+
 pub const INTERVAL_MS: u64 = 4_000;
 pub const MAX_WINDOW_US: u64 = 12_000_000;
 pub const ACTIVE_BYTES_PER_SEC: u64 = 1_048_576;
@@ -14,6 +16,25 @@ const UNKNOWN_SAMPLES: u8 = 3;
 const EVENT_LIMIT: usize = 64;
 const DRY_REASON: &str = "empty_queue_in_open_pressure_episode";
 const NO_OWNER: &str = "not_consulted";
+
+#[derive(Deserialize, Serialize)]
+struct DevelopmentDefaults {
+    interval_ms: u64,
+    maximum_window_us: u64,
+    active_bytes_per_second: u64,
+    entry_samples: usize,
+    active_windows: usize,
+    recovery_samples: usize,
+}
+
+const DEVELOPMENT_DEFAULTS: DevelopmentDefaults = DevelopmentDefaults {
+    interval_ms: INTERVAL_MS,
+    maximum_window_us: MAX_WINDOW_US,
+    active_bytes_per_second: ACTIVE_BYTES_PER_SEC,
+    entry_samples: ENTRY_SAMPLES,
+    active_windows: ACTIVE_WINDOWS,
+    recovery_samples: RECOVERY_SAMPLES,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -129,11 +150,15 @@ impl Paging {
     }
 
     fn active(self) -> bool {
+        self.active_at(ACTIVE_BYTES_PER_SEC)
+    }
+
+    fn active_at(self, threshold: u64) -> bool {
         matches!(
             self,
             Self::Observed { swap_in_pages, swap_out_pages, page_bytes, interval_us, .. }
                 if u128::from(swap_in_pages.max(swap_out_pages)) * u128::from(page_bytes) * 1_000_000
-                    >= u128::from(ACTIVE_BYTES_PER_SEC) * u128::from(interval_us)
+                    >= u128::from(threshold) * u128::from(interval_us)
         )
     }
 }
@@ -539,14 +564,7 @@ impl Monitor {
             "observed_state": self.state,
             "last_sample": self.last_observation,
             "open_episode": self.episode.as_ref().map(|episode| episode.id),
-            "development_defaults": {
-                "interval_ms": INTERVAL_MS,
-                "maximum_window_us": MAX_WINDOW_US,
-                "active_bytes_per_second": ACTIVE_BYTES_PER_SEC,
-                "entry_samples": ENTRY_SAMPLES,
-                "active_windows": ACTIVE_WINDOWS,
-                "recovery_samples": RECOVERY_SAMPLES,
-            },
+            "development_defaults": DEVELOPMENT_DEFAULTS,
             "events": self.events,
         }))
     }
@@ -582,6 +600,126 @@ mod tests {
             .iter()
             .filter(|event| event["event"]["kind"] == kind)
             .count()
+    }
+
+    #[test]
+    fn incident_reader_preserves_producer_coverage_and_opening_streak() {
+        let mut monitor = Monitor::new("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(), 0, None);
+        let render = |monitor: &Monitor| incident::history(Some(&monitor.encode().unwrap()));
+        for second in [0, 4] {
+            monitor.observe(at(second, Some(Level::Normal), 0), || None);
+        }
+        let quiet = render(&monitor);
+        assert_eq!(quiet["coverage"]["latest"], "quiet_at_latest_reading");
+        assert_eq!(quiet["coverage"]["current_epoch_start_retained"], true);
+
+        monitor.observe(at(20, Some(Level::Normal), 0), || None);
+        let gap = render(&monitor);
+        assert_eq!(gap["coverage"]["latest"], "unknown");
+        assert_eq!(
+            gap["coverage"]["latest_observation"]["paging"]["reason"],
+            "gap"
+        );
+
+        for (second, pages) in [(24, 1024), (28, 2048), (32, 3072), (36, 4096)] {
+            monitor.observe(at(second, Some(Level::Warning), pages), || {
+                Some(QueueCounts { held: 0, queued: 0 })
+            });
+        }
+        let open = render(&monitor);
+        let episode = &open["episodes"][0];
+        assert_eq!(episode["status"], "open_in_latest_report");
+        assert_eq!(
+            episode["opening_evidence"][0]["paging"]["swap_out_pages"],
+            1024
+        );
+        assert_eq!(
+            episode["opening_evidence"][3]["paging"]["swap_out_bytes_per_sec"],
+            4_194_304.0
+        );
+        assert_eq!(
+            episode["decision"]["queue"],
+            serde_json::json!({"held": 0, "queued": 0})
+        );
+        assert_eq!(episode["decision"]["observer_action"], "none");
+        assert_eq!(
+            episode["decision"]["next_comparable_after_decision"]["state"],
+            "none_yet"
+        );
+
+        for second in [40, 44, 48, 52, 56] {
+            monitor.observe(at(second, Some(Level::Normal), 4096), || None);
+        }
+        monitor.observe(at(60, Some(Level::Normal), 4096), || None);
+        let closed = render(&monitor);
+        let episode = &closed["episodes"][0];
+        assert_eq!(episode["status"], "closed_in_history");
+        assert_eq!(
+            episode["decision"]["next_comparable_after_decision"]["observation"]["mono_us"],
+            40_000_000
+        );
+        assert_eq!(episode["closed"]["mono_us"], 56_000_000);
+        assert_eq!(episode["post_close_follow_up"], "not_tracked_by_producer");
+        assert_eq!(
+            closed["coverage"]["latest_observation"]["mono_us"],
+            60_000_000
+        );
+        assert_eq!(closed["present_pressure"], "unknown");
+    }
+
+    #[test]
+    fn incident_separates_older_unclosed_history_after_monitor_restart() {
+        let mut monitor = Monitor::new("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(), 0, None);
+        for second in [0, 4, 8, 12, 16] {
+            monitor.observe(at(second, Some(Level::Warning), second * 256), || {
+                Some(QueueCounts { held: 0, queued: 0 })
+            });
+        }
+        let old = monitor.encode().unwrap();
+        let restarted = Monitor::new("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(), 20, Some(&old));
+        let view = incident::history(Some(&restarted.encode().unwrap()));
+        assert_eq!(view["observer"], "historical");
+        assert_eq!(view["coverage"]["latest"], "unknown");
+        assert!(view["coverage"]["latest_observation"].is_null());
+        let episode = &view["episodes"][0];
+        assert_eq!(episode["status"], "ended_without_recorded_closure");
+        assert_eq!(
+            episode["decision"]["next_comparable_after_decision"]["state"],
+            "monitor_restarted"
+        );
+        assert!(episode.get("post_close_follow_up").is_none());
+    }
+
+    #[test]
+    fn incident_closed_episode_preserves_decision_recording_after_retention() {
+        for evaluated in [false, true] {
+            let mut monitor = Monitor::new("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(), 0, None);
+            for second in [0, 4, 8, 12, 16] {
+                monitor.observe(at(second, Some(Level::Warning), second * 256), || {
+                    evaluated.then_some(QueueCounts { held: 0, queued: 0 })
+                });
+            }
+            for second in [20, 24, 28, 32, 36] {
+                monitor.observe(at(second, Some(Level::Normal), 4096), || None);
+            }
+
+            // Retention keeps a suffix. Retain the real closing event alone
+            // so the decision (when there was one) and its reason are lost.
+            let mut report: serde_json::Value =
+                serde_json::from_slice(&monitor.encode().unwrap()).unwrap();
+            let closing = report["events"].as_array_mut().unwrap().pop().unwrap();
+            assert_eq!(closing["event"]["kind"], "episode_closed");
+            assert_eq!(closing["event"]["decision_recorded"], evaluated);
+            report["events"] = serde_json::json!([closing]);
+            let view = incident::history(Some(&serde_json::to_vec(&report).unwrap()));
+            assert_eq!(
+                view["episodes"][0]["decision"],
+                serde_json::json!({
+                    "state": if evaluated { "recorded_details_not_retained" } else { "none_recorded" },
+                    "reason": "unknown",
+                }),
+            );
+        }
     }
 
     #[test]

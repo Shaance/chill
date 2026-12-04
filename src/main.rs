@@ -19,6 +19,7 @@ const STATE_DIR: &str = "CHILL_STATE_DIR";
 const LEGACY_STATE_DIR: &str = "WORKSTATION_COORDINATOR_STATE_DIR";
 const USAGE: &str = "chill serve
 chill serve --experimental-pressure-monitor
+chill incident [--attempt-report FILE]
 chill service pause|resume|status (macOS also supports install|remove)
 chill submit|run (--key-file PATH | --key ID) [--owner LABEL] -- COMMAND [ARG ...]
 chill run -- COMMAND [ARG ...]
@@ -95,6 +96,7 @@ fn dispatch() -> io::Result<i32> {
         Some("run") => client::submit(&root, args, true),
         Some("wait") => client::observe(&root, &args, true),
         Some("status") => client::observe(&root, &args, false),
+        Some("incident") => pressure_report::incident(&root, &args),
         Some("cancel") => client::cancel(&root, &args),
         Some("release") => client::release(&root, &args),
         _ => Err(invalid(USAGE)),
