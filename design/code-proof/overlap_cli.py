@@ -62,7 +62,7 @@ STALLED_INSPECTION = """fn inspect_search_path(path: &Path) -> io::Result<fs::Me
     fs::symlink_metadata(path)
 }"""
 WORK = """#!/bin/sh
-[ "$#" -eq {argument_count} ] &&
+{entry_check}[ "$#" -eq {argument_count} ] &&
     [ "$1" = "--offline" ] && [ "$2" = "--locked" ] &&
     [ "$3" = "--jobs" ] && [ "$4" = "2" ] &&
     [ "$5" = "--bin" ] && [ "$6" = "{bin_name}" ] &&
@@ -81,6 +81,19 @@ done
 [ -f go ] || exit 95
 exit {exit_code}
 """
+SNAPSHOT_INCUMBENT = """IFS= read -r incumbent < {record} || [ -n "$incumbent" ] || exit 94
+printf '%s' "$incumbent" > incumbent-at-start.json || exit 94
+"""
+
+
+def require_incumbent_exit_at_start(snapshot, nonce, outcome):
+    incumbent = json.loads(snapshot.read_bytes())
+    phase = incumbent["phase"]
+    assert (
+        incumbent.get("nonce") == nonce
+        and isinstance(phase, dict)
+        and phase.get("Exited", {}).get("outcome") == outcome
+    ), "successor entered before the original surviving incumbent's exit was adopted"
 
 
 def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=False,
@@ -130,6 +143,7 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
         jobs[C] = ("c", 11)
     if restart_observe:
         jobs[D] = ("d", 13)
+    second_job = B if first_job == A else A
     bin_names = {"a": "log-reader", "b": "feed-cli", "c": "tag-index", "d": "feed-refresh"}
     target_dirs = {label: root / f"target {label}" for label, _ in jobs.values()}
     for label, code in jobs.values():
@@ -137,6 +151,9 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
         cwd.mkdir()
         expects_feature = unsupported_option and label == "b"
         (cwd / "build").write_text(WORK.format(
+            # Open the scheduler's atomic job row as D's first workload action.
+            entry_check=SNAPSHOT_INCUMBENT.format(record=shlex.quote(str(root / f"{second_job}.json")))
+            if label == "d" else "",
             label=label, exit_code=code, bin_name=bin_names[label],
             target=shlex.quote(str(target_dirs[label])),
             argument_count=10 if expects_feature else 8,
@@ -205,9 +222,10 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
             assert (reply.returncode, reply.stdout, reply.stderr) == (
                 code, f"{label} output\n", f"{label} error\n",
             ), reply
-        identity, _ = json.loads((root / job / "receipt").read_bytes())
+        identity, receipt = json.loads((root / job / "receipt").read_bytes())
         assert identity == {"id": job, "nonce": grant["nonce"]}
         assert len((root / label / "starts").read_text().splitlines()) == 1
+        return receipt
 
     def paired(first_id, second_id):
         first, second = record(first_id), record(second_id)
@@ -222,7 +240,6 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
 
     try:
         until(lambda: command("status").returncode == 0, "no overlap fixture listener")
-        second_job = B if first_job == A else A
         first_client = start(first_job)
         if concurrent:
             second_client = start(second_job)
@@ -316,7 +333,9 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
             ungranted(C, "Abandoned")
             assert command("wait", C).returncode == 125
             accepted(start(D))
-            assert " queued " in status(D)
+            queued = status(D)
+            assert " queued " in queued
+            assert "second_slot_advice=" not in queued, "Observe advised while both original grants were held"
             ungranted(D, "Queued")
 
         open_gate(first_job)
@@ -335,13 +354,16 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
         open_gate(second_job)
         if not restart_observe:
             result(first_job, first)
-        result(second_job, second)
+        receipt = result(second_job, second)
         if restart_observe:
             assert record(second_job)["nonce"] == second["nonce"]
             until(lambda: ready(D), "fresh successor did not run after both incumbents settled", 8)
             successor = record(D)
             assert successor["phase"] == "Granted" and "paired_grant" not in successor
             assert successor["nonce"] not in (first["nonce"], second["nonce"])
+            outcome = receipt["Exited"]["outcome"]
+            assert outcome == {"Exit": jobs[second_job][1]}
+            require_incumbent_exit_at_start(root / "d" / "incumbent-at-start.json", second["nonce"], outcome)
             open_gate(D)
             result(D, successor)
             ungranted(C, "Abandoned")
