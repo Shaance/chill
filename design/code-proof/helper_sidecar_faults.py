@@ -14,7 +14,7 @@ from probe import kill_wait, until
 
 
 RESERVE = """pub fn reserve(directory: &File, identity: &Identity) -> io::Result<File> {
-    let name = name(identity);"""
+    let name = observation_name(&identity.id, identity.nonce);"""
 COLLISION = RESERVE + """
     if std::path::Path::new("make-observation-directory").exists() {
         // SAFETY: The test supplies a writable, disposable attempt directory.
@@ -46,7 +46,7 @@ CONTROL_BARRIER = """    if identity.id == "FIRST_FIXTURE_ID"
         assert!(gate.exists(), "control retirement remained blocked");
     }
 """.replace("FIRST_FIXTURE_ID", A) + CONTROL_END
-DISCARD = "            let _ = sidecar::prune(&root_fd, &identity);"
+DISCARD = "            let _ = storage::unlink_helper_observation(&root_fd, &identity.id, identity.nonce);"
 DISCARD_OBSERVED = DISCARD + '\n            std::fs::write("discarded-late-reservation", []).unwrap();'
 PUBLISH = """    if let Ok(bytes) = serde_json::to_vec(&(identity, observed))"""
 BARRIER = """    let gate = std::path::Path::new("allow-observation");

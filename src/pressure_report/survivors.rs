@@ -60,7 +60,7 @@ mod macos {
         },
         protocol::Phase,
         recovery::BootEvidence,
-        storage::Record,
+        storage::{Record, observation_name},
     };
 
     use super::super::{open_private_root, open_regular_child, read_bounded_report};
@@ -94,7 +94,7 @@ mod macos {
             id: id.to_owned(),
             nonce,
         };
-        let observed = open_regular_child(&root, &sidecar::name(&identity))
+        let observed = open_regular_child(&root, &observation_name(id, nonce))
             .ok()
             .and_then(|file| sidecar::read(file, &identity).ok().flatten());
         // Expiry or replacement can occur while reading the optional evidence.

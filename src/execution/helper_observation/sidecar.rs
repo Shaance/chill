@@ -1,7 +1,6 @@
 //! An optional attempt observation. A reserved descriptor cannot recreate its name.
 
 use std::{
-    ffi::CString,
     fs::File,
     io::{self, Read},
     os::{
@@ -11,37 +10,12 @@ use std::{
 };
 
 use super::{MAX_HELPERS, MAX_OBSERVATION_BYTES, ObservedHelpers};
-use crate::{execution::attempt_owner::Identity, protocol::check_id, storage::OBSERVATION_PREFIX};
+use crate::{execution::attempt_owner::Identity, storage::observation_name};
 
 const LIMIT: usize = MAX_OBSERVATION_BYTES + 128;
 
-pub fn name(identity: &Identity) -> CString {
-    CString::new(format!(
-        "{OBSERVATION_PREFIX}{}.{:032x}",
-        identity.id,
-        u128::from_be_bytes(identity.nonce),
-    ))
-    .expect("validated observation name has no NUL")
-}
-
-pub fn identity_from_name(name: &str) -> Option<Identity> {
-    let (id, nonce) = name.strip_prefix(OBSERVATION_PREFIX)?.split_once('.')?;
-    check_id(id).ok()?;
-    if nonce.len() != 32
-        || !nonce
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return None;
-    }
-    Some(Identity {
-        id: id.to_owned(),
-        nonce: u128::from_str_radix(nonce, 16).ok()?.to_be_bytes(),
-    })
-}
-
 pub fn reserve(directory: &File, identity: &Identity) -> io::Result<File> {
-    let name = name(identity);
+    let name = observation_name(&identity.id, identity.nonce);
     // SAFETY: The parent fd and the NUL-terminated leaf are live. O_CREAT
     // takes a mode argument; all other flags operate on this exact new leaf.
     let fd = unsafe {
@@ -101,24 +75,10 @@ pub fn read(file: File, expected: &Identity) -> io::Result<Option<ObservedHelper
     Ok(valid.then_some(observed))
 }
 
-pub fn prune(directory: &File, identity: &Identity) -> io::Result<()> {
-    check_id(&identity.id)?;
-    let name = name(identity);
-    // SAFETY: Unlink the exact observation name, without following symlinks or
-    // removing directories. It is safe if its prior writer still has the fd.
-    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::NotFound {
-        return Ok(());
-    }
-    Err(error)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::unlink_helper_observation;
     use std::fs;
 
     #[test]
@@ -131,23 +91,24 @@ mod tests {
             nonce: [1; 16],
         };
         let directory = File::open(root.path()).unwrap();
-        let path = root.path().join(name(&identity).to_str().unwrap());
+        let name = observation_name(&identity.id, identity.nonce);
+        let path = root.path().join(name.to_str().unwrap());
         let foreign = Identity {
             id: identity.id.clone(),
             nonce: [2; 16],
         };
-        let unrelated = root.path().join(name(&foreign).to_str().unwrap());
+        let name = observation_name(&foreign.id, foreign.nonce);
+        let unrelated = root.path().join(name.to_str().unwrap());
         fs::write(&unrelated, b"other attempt").unwrap();
-        assert_eq!(
-            identity_from_name(name(&identity).to_str().unwrap()).as_ref(),
-            Some(&identity)
-        );
 
         fs::create_dir(&path).unwrap();
         assert!(reserve(&directory, &identity).is_err());
-        assert!(prune(&directory, &identity).is_err());
+        assert!(unlink_helper_observation(&directory, &identity.id, identity.nonce).is_err());
         assert!(path.is_dir());
         fs::remove_dir(&path).unwrap();
+        unlink_helper_observation(&directory, &identity.id, identity.nonce).unwrap();
+        let error = unlink_helper_observation(&directory, "invalid", identity.nonce).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 
         let observation = ObservedHelpers {
             boot: BootEvidence::new(&[7; 32], b"host", b"boot"),
@@ -181,9 +142,9 @@ mod tests {
                 .is_none()
         );
 
-        prune(&directory, &identity).unwrap();
+        unlink_helper_observation(&directory, &identity.id, identity.nonce).unwrap();
         let held_descriptor = reserve(&directory, &identity).unwrap();
-        prune(&directory, &identity).unwrap();
+        unlink_helper_observation(&directory, &identity.id, identity.nonce).unwrap();
         publish(held_descriptor, &identity, &observation);
         assert!(!path.exists());
         assert_eq!(fs::read(unrelated).unwrap(), b"other attempt");
