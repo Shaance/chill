@@ -11,9 +11,10 @@ import tempfile
 
 from launch_windows import A, B, UNKNOWN as C, build, replace_once
 from overlap_fixture import cleanup, spawn_submit
-from probe import until
+from probe import kill_wait, until
 
 
+D = f"{4:032x}"
 TEST_BUDGET_INTERACTIVE = 200
 TEST_BUDGET_SERVER = 250
 GRANT_CAPTURE = """pub fn read_resources() -> Resources {
@@ -83,7 +84,8 @@ exit {exit_code}
 
 
 def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=False,
-          stall=False, first_job=A, unsupported_option=False, observe=False):
+          stall=False, first_job=A, unsupported_option=False, observe=False,
+          restart_observe=False):
     root.mkdir(mode=0o700)
     search = root / "bin"
     search.mkdir()
@@ -120,11 +122,15 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
     }
     if observe:
         policy["overlap"]["mode"] = "observe"
+    if restart_observe:
+        policy["overlap"]["mode"] = "grant"
     (root / "admission-policy").write_text(json.dumps(policy))
     jobs = {A: ("a", 7), B: ("b", 9)}
-    if stall:
+    if stall or restart_observe:
         jobs[C] = ("c", 11)
-    bin_names = {"a": "log-reader", "b": "feed-cli", "c": "tag-index"}
+    if restart_observe:
+        jobs[D] = ("d", 13)
+    bin_names = {"a": "log-reader", "b": "feed-cli", "c": "tag-index", "d": "feed-refresh"}
     target_dirs = {label: root / f"target {label}" for label, _ in jobs.values()}
     for label, code in jobs.values():
         cwd = root / label
@@ -169,6 +175,12 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
 
     def record(job):
         return json.loads((root / f"{job}.json").read_bytes())
+
+    def ungranted(job, phase):
+        saved = record(job)
+        assert saved["phase"] == phase and "nonce" not in saved and "paired_grant" not in saved
+        assert not (root / job / "receipt").exists()
+        assert not (root / jobs[job][0] / "starts").exists()
 
     def ready(job):
         label, _ = jobs[job]
@@ -270,14 +282,51 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
         else:
             second = record(second_job)
 
+        if restart_observe:
+            accepted(start(C))
+            assert " queued " in status(C)
+            ungranted(C, "Queued")
+            kill_wait(daemon)
+            policy["overlap"]["mode"] = "observe"
+            (root / "admission-policy").write_text(json.dumps(policy))
+            daemon = subprocess.Popen([binary, "serve"], cwd=root, env={"CHILL_STATE_DIR": str(root)})
+            until(lambda: ready(first_job) and ready(second_job), "original pair was not rejoined", 8)
+            paired(first_job, second_job)
+            assert record(first_job)["nonce"] == first["nonce"]
+            assert record(second_job)["nonce"] == second["nonce"]
+            assert "abandoned (daemon stopped before launch)" in status(C)
+            ungranted(C, "Abandoned")
+            assert command("wait", C).returncode == 125
+            accepted(start(D))
+            assert " queued " in status(D)
+            ungranted(D, "Queued")
+
         open_gate(first_job)
+        if restart_observe:
+            result(first_job, first)
+            assert record(first_job)["nonce"] == first["nonce"]
+            until(lambda: "second_slot_advice=incumbent_estimate_unavailable" in status(D),
+                  "Observe did not evaluate the queued successor beside the surviving grant", 8)
+            assert ready(second_job)
+            assert record(second_job)["nonce"] == second["nonce"]
+            ungranted(D, "Queued")
         if deferred is not None:
             until(lambda: ready(second_job), "denied workload did not run after first settled", 8)
             second = record(second_job)
             assert second["phase"] == "Granted" and "paired_grant" not in second
         open_gate(second_job)
-        result(first_job, first)
+        if not restart_observe:
+            result(first_job, first)
         result(second_job, second)
+        if restart_observe:
+            assert record(second_job)["nonce"] == second["nonce"]
+            until(lambda: ready(D), "fresh successor did not run after both incumbents settled", 8)
+            successor = record(D)
+            assert successor["phase"] == "Granted" and "paired_grant" not in successor
+            assert successor["nonce"] not in (first["nonce"], second["nonce"])
+            open_gate(D)
+            result(D, successor)
+            ungranted(C, "Abandoned")
         if observe:
             assert f"second_slot_advice={deferred}" in status(second_job)
             assert "second_slot_advice" in record(second_job)["audit"]
@@ -291,6 +340,8 @@ def drill(binary, root, profile, budget, min_idle, *, deferred=None, concurrent=
     if observe:
         source = "injected host reading" if deferred in ("eligible", "pressure") else "before host probe"
         print(f"PASS {root.name}: advice={deferred} ({source}), one grant during contention, contender ran once after release")
+    elif restart_observe:
+        print(f"PASS {root.name}: original grants replayed, old queue abandoned, fresh first grant after both settled")
     else:
         print(f"PASS {root.name}: exact two results and scoped grant ordering")
 
@@ -325,6 +376,8 @@ def main():
         for decision in ("eligible", "pressure", "disk_below_floor", "candidate_unclassified"):
             drill(binary, root / f"observe-{decision}", "server", TEST_BUDGET_SERVER, 5000,
                   deferred=decision, observe=True, unsupported_option=decision == "candidate_unclassified")
+        drill(binary, root / "restart-grant-to-observe", "server", TEST_BUDGET_SERVER, 5000,
+              restart_observe=True)
     except BaseException:
         print(f"Retained overlap fixture for diagnosis: {root}", file=sys.stderr)
         raise
