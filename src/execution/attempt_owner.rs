@@ -17,6 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "macos")]
+use super::helper_observation::{Sampler, sidecar};
 use super::{Running, SpawnError, StreamCapture, require_waitable_children};
 use crate::{
     invalid,
@@ -93,6 +95,14 @@ impl Identity {
             return Err(invalid("attempt control reply identity mismatch"));
         }
         Ok(reply)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn control_retired(&self, root: &Path) -> bool {
+        matches!(
+            fs::symlink_metadata(self.socket(root)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        )
     }
 
     pub fn read_receipt(&self, root: &Path) -> io::Result<Option<AttemptResult>> {
@@ -249,13 +259,15 @@ pub fn run() -> io::Result<()> {
         return Err(invalid("selected executable must be absolute"));
     }
     check_id(&identity.id)?;
-    if !storage::read_record(root, &identity.id)?.is_some_and(|record| {
+    let Some(_grant) = storage::read_record(root, &identity.id)?.filter(|record| {
         matches!(record.phase, Phase::Granted)
             && record.release.is_none()
             && record.nonce == Some(identity.nonce)
-    }) {
+    }) else {
         return Err(invalid("attempt owner requires a durable grant"));
-    }
+    };
+    #[cfg(target_os = "macos")]
+    let mut helpers = _grant.boot.map(Sampler::new);
 
     let directory = identity.directory(root);
     // Never reuse this directory. Even a second channel for the same durable
@@ -264,7 +276,6 @@ pub fn run() -> io::Result<()> {
     let directory_fd = File::open(&directory)?;
     let root_fd = File::open(root)?;
     root_fd.sync_all()?;
-
     let socket = identity.socket(root);
     // SAFETY: the owner is single-threaded until it launches the command.
     let mask = unsafe { libc::umask(0o077) };
@@ -272,7 +283,7 @@ pub fn run() -> io::Result<()> {
     // SAFETY: restore the inherited mask before spawning the workload.
     unsafe { libc::umask(mask) };
     let listener = listener?;
-    let _socket = SocketPath(socket);
+    let socket = SocketPath(socket);
     listener.set_nonblocking(true)?;
 
     let prepared = prepare_launch(&mut handoff, root, &root_fd, &identity);
@@ -311,6 +322,12 @@ pub fn run() -> io::Result<()> {
                             cancel_requested,
                         };
                     }
+                    #[cfg(target_os = "macos")]
+                    if let Some(sampler) = &mut helpers {
+                        sampler.sample(&mut running, |running| {
+                            accept_control(&listener, &identity, ControlState::Running(running));
+                        });
+                    }
                     serve_control(&listener, &identity, ControlState::Running(&mut running));
                 },
                 Err(SpawnError::Rejected(error)) => {
@@ -336,7 +353,26 @@ pub fn run() -> io::Result<()> {
         publisher
             .join()
             .map_err(|_| io::Error::other("attempt receipt publisher panicked"))
-    })
+    })?;
+    drop(listener);
+    drop(socket);
+
+    #[cfg(target_os = "macos")]
+    if let Some(observed) = helpers.and_then(Sampler::finish)
+        && let Ok(descriptor) = sidecar::reserve(&root_fd, &identity)
+    {
+        // Expiry commits before unlinking. If its unlink preceded reserve,
+        // checking the job after reserve stops this writer from reviving it.
+        let retained = storage::read_record(root, &identity.id).is_ok_and(|record| {
+            record.is_some_and(|record| record.retains_observation(identity.nonce))
+        });
+        if retained {
+            sidecar::publish(descriptor, &identity, &observed);
+        } else {
+            let _ = sidecar::prune(&root_fd, &identity);
+        }
+    }
+    Ok(())
 }
 
 fn close_inherited_descriptors() -> io::Result<()> {
@@ -471,9 +507,13 @@ fn serve_launch(
 }
 
 fn serve_control(listener: &UnixListener, identity: &Identity, state: ControlState<'_>) {
-    if matches!(wait_readable(listener.as_raw_fd(), POLL_INTERVAL), Ok(true))
-        && let Ok((mut stream, _)) = listener.accept()
-    {
+    if matches!(wait_readable(listener.as_raw_fd(), POLL_INTERVAL), Ok(true)) {
+        accept_control(listener, identity, state);
+    }
+}
+
+fn accept_control(listener: &UnixListener, identity: &Identity, state: ControlState<'_>) {
+    if let Ok((mut stream, _)) = listener.accept() {
         let _ = exchange(&mut stream, identity, state);
     }
 }

@@ -137,13 +137,32 @@ enum LateReceipt {
     Unreadable,
 }
 
+struct OwnerProcess {
+    child: Child,
+    #[cfg(any(target_os = "macos", test))]
+    identity: attempt_owner::Identity,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl OwnerProcess {
+    fn diagnostic_tail(&self, storage: &Storage) -> bool {
+        self.identity.control_retired(storage.root())
+            && storage.read(&self.identity.id).is_ok_and(|record| {
+                record.is_some_and(|record| {
+                    record.nonce == Some(self.identity.nonce)
+                        && matches!(record.phase, Phase::Exited { .. })
+                })
+            })
+    }
+}
+
 pub struct Scheduler {
     storage: Storage,
     admission: Option<Admission>,
     waiting: VecDeque<Queued>,
     cancellation_pending: HashSet<String>,
     holders: BTreeMap<String, Holder>,
-    owners: Vec<Child>,
+    owners: Vec<OwnerProcess>,
     boot: Option<BootEvidence>,
     history: History,
     admission_preview: Sampler,
@@ -156,8 +175,23 @@ impl Scheduler {
     pub fn replay(storage: Storage, boot: Option<BootEvidence>) -> io::Result<Self> {
         let admission = storage.admission()?;
         let (disk_admission, overlap) = DiskAdmission::load(storage.root())?;
-        let records = recovery_records(&storage)?;
+        #[cfg(any(target_os = "macos", test))]
+        let mut observations = Vec::new();
+        let records = recovery_records(&storage, |_name| {
+            #[cfg(any(target_os = "macos", test))]
+            observations
+                .extend(crate::execution::helper_observation::sidecar::identity_from_name(_name));
+        })?;
         let (legacy, mut interrupted) = interrupted_releases(&storage, &records)?;
+        #[cfg(any(target_os = "macos", test))]
+        for identity in observations {
+            let retain = records
+                .get(&identity.id)
+                .is_some_and(|record| record.retains_observation(identity.nonce));
+            if !retain {
+                storage.prune_helper_observation(&identity.id, Some(identity.nonce));
+            }
+        }
         if let Some(id) = legacy {
             storage.write_release_intent(&id, records[&id].nonce)?;
             storage.finish_legacy_release_migration()?;
@@ -404,7 +438,13 @@ impl Scheduler {
 
     #[cfg(any(target_os = "macos", test))]
     fn retire(&mut self) -> io::Result<Response> {
-        if !self.holders.is_empty() || !self.waiting.is_empty() || !self.owners.is_empty() {
+        if !self.holders.is_empty()
+            || !self.waiting.is_empty()
+            || self
+                .owners
+                .iter()
+                .any(|owner| !owner.diagnostic_tail(&self.storage))
+        {
             return Ok(Response::error(
                 "service is not idle; wait for queued work and execution owners to settle",
             ));
@@ -838,11 +878,12 @@ impl Scheduler {
         now: Instant,
         read_host: impl Fn() -> host_memory::Resources,
     ) -> io::Result<()> {
-        self.owners.retain_mut(|child| match child.try_wait() {
-            Ok(None) => true,
-            Err(error) => error.kind() == io::ErrorKind::Interrupted,
-            Ok(Some(_)) => false,
-        });
+        self.owners
+            .retain_mut(|owner| match owner.child.try_wait() {
+                Ok(None) => true,
+                Err(error) => error.kind() == io::ErrorKind::Interrupted,
+                Ok(Some(_)) => false,
+            });
         let due: Vec<_> = self
             .holders
             .iter()
@@ -983,7 +1024,14 @@ impl Scheduler {
                     continue;
                 }
             };
-            self.owners.push(child);
+            self.owners.push(OwnerProcess {
+                child,
+                #[cfg(any(target_os = "macos", test))]
+                identity: attempt_owner::Identity {
+                    id: id.clone(),
+                    nonce: record.nonce.expect("a durable permit recorded its nonce"),
+                },
+            });
             if let Ok(ready) = ready {
                 // Ambiguous delivery stays held until exact owner evidence arrives.
                 let startup = ready.go().ok();
@@ -1243,10 +1291,13 @@ fn recorded_grant(record: &Record) -> bool {
 
 // Validate the full image before adopting receipts, repairing commits or starting
 // the listener. Authentic pairs can drain even when current admission capacity is one.
-fn recovery_records(storage: &Storage) -> io::Result<BTreeMap<String, Record>> {
+fn recovery_records(
+    storage: &Storage,
+    observe_name: impl FnMut(&str),
+) -> io::Result<BTreeMap<String, Record>> {
     let mut records = BTreeMap::new();
     let mut nonces = HashSet::new();
-    for id in storage.ids()? {
+    for id in storage.ids(observe_name)? {
         let record = storage
             .read(&id)?
             .ok_or_else(|| io::Error::other("missing job record"))?;
@@ -1346,7 +1397,7 @@ fn retirement_blocker(
     storage: &Storage,
     boot: Option<&BootEvidence>,
 ) -> io::Result<Option<String>> {
-    let records = recovery_records(storage)?;
+    let records = recovery_records(storage, |_| {})?;
     let (legacy, pending) = interrupted_releases(storage, &records)?;
     for (id, record) in records {
         if matches!(record.phase, Phase::Queued) {
@@ -1528,6 +1579,199 @@ mod tests {
         let scheduler = Scheduler::replay(storage, None).unwrap();
         assert_eq!(scheduler.holders.keys().collect::<Vec<_>>(), [&b, &c]);
         assert_eq!((snapshot(&b), snapshot(&c)), original);
+    }
+
+    #[test]
+    fn malformed_observation_names_and_payloads_cannot_change_core_replay() {
+        use crate::execution::helper_observation::sidecar;
+        use serde_json::json;
+
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let storage = Storage::lock(root.path()).unwrap();
+        let identity = attempt_owner::Identity {
+            id: "a".repeat(32),
+            nonce: [1; 16],
+        };
+        let mut row =
+            json!({"fingerprint": "fixture", "phase": "Granted", "nonce": identity.nonce});
+        row["audit"] = json!({"slot_occupied": true, "submitted_ms": 1});
+        fs::write(
+            root.path().join(format!("{}.json", identity.id)),
+            row.to_string(),
+        )
+        .unwrap();
+        let attempt = root.path().join(&identity.id);
+        fs::create_dir(&attempt).unwrap();
+        let unknown_name = root.path().join("observation.invalid.json");
+        fs::write(&unknown_name, b"malformed optional namespace member").unwrap();
+        let name = sidecar::name(&identity);
+        let exact_name = root.path().join(name.to_str().unwrap());
+        fs::write(&exact_name, b"malformed exact observation").unwrap();
+        assert!(unresolved_grant(
+            &storage.read(&identity.id).unwrap().unwrap()
+        ));
+        assert!(retirement_blocker(&storage, None).unwrap().is_some());
+
+        let capture = json!({"seen": 0, "kept": 0, "state": "Complete"});
+        let receipt = json!([
+            &identity,
+            {"Exited": {
+                "outcome": {"Exit": 41}, "captures": [capture, capture],
+                "started_ms": 1, "finished_ms": 2,
+            }},
+        ])
+        .to_string();
+        let receipt_path = attempt.join("receipt");
+        fs::write(&receipt_path, &receipt).unwrap();
+        assert!(retirement_blocker(&storage, None).unwrap().is_none());
+
+        let scheduler = Scheduler::replay(storage, None).unwrap();
+        assert!(scheduler.holders.is_empty());
+        let recovered = scheduler.storage.read(&identity.id).unwrap().unwrap();
+        assert!(matches!(
+            recovered.phase,
+            Phase::Exited {
+                outcome: crate::protocol::Outcome::Exit(41),
+                ..
+            }
+        ));
+        assert_eq!(recovered.nonce, Some(identity.nonce));
+        assert_eq!(fs::read_to_string(receipt_path).unwrap(), receipt);
+        assert!(exact_name.is_file() && unknown_name.is_file());
+    }
+
+    #[test]
+    fn invalid_release_marker_prevents_optional_observation_cleanup() {
+        use crate::execution::helper_observation::sidecar;
+
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let storage = Storage::lock(root.path()).unwrap();
+        let identity = attempt_owner::Identity {
+            id: "a".repeat(32),
+            nonce: [1; 16],
+        };
+        let name = sidecar::name(&identity);
+        let path = root.path().join(name.to_str().unwrap());
+        fs::write(&path, b"optional orphan").unwrap();
+        fs::write(root.path().join("release-intent"), b"malformed").unwrap();
+        assert!(Scheduler::replay(storage, None).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"optional orphan");
+    }
+
+    #[test]
+    fn expired_sidecars_are_pruned_on_replay_without_record_bookkeeping() {
+        use crate::execution::helper_observation::sidecar;
+        use serde_json::json;
+
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let storage = Storage::lock(root.path()).unwrap();
+        let identity = attempt_owner::Identity {
+            id: "a".repeat(32),
+            nonce: [1; 16],
+        };
+        let record: Record = serde_json::from_value(json!({
+            "fingerprint": "fixture", "nonce": identity.nonce,
+            "phase": {"Exited": {"outcome": {"Exit": 41}, "truncated": false}},
+            "audit": {"slot_occupied": false, "submitted_ms": 1, "finished_ms": 2},
+        }))
+        .unwrap();
+        storage.write(&identity.id, &record).unwrap();
+        let name = sidecar::name(&identity);
+        let observation = root.path().join(name.to_str().unwrap());
+        // The collision prevents unlink, while expiry still commits.
+        fs::create_dir(&observation).unwrap();
+        let mut history = History::default();
+        history.restore(&storage, identity.id.clone(), 2);
+        for counter in 0..16 {
+            history.remember(&storage, format!("{counter:032x}"), 3 + counter);
+        }
+        assert!(storage.read(&identity.id).unwrap().unwrap().audit.is_none());
+
+        // A failed optional unlink cannot block a real startup.
+        let scheduler = Scheduler::replay(storage, None).unwrap();
+        assert!(observation.is_dir());
+        let record_path = root.path().join(format!("{}.json", identity.id));
+        let expired_row = fs::read(&record_path).unwrap();
+
+        fs::remove_dir(&observation).unwrap();
+        let descriptor = sidecar::reserve(&File::open(root.path()).unwrap(), &identity).unwrap();
+        let scheduler = Scheduler::replay(scheduler.storage, None).unwrap();
+        drop(descriptor);
+        assert!(!observation.exists());
+        assert_eq!(fs::read(record_path).unwrap(), expired_row);
+        let recovered = scheduler.storage.read(&identity.id).unwrap().unwrap();
+        assert!(matches!(
+            recovered.phase,
+            Phase::Exited {
+                outcome: crate::protocol::Outcome::Exit(41),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn retirement_requires_every_tracked_owner_to_match_its_settled_attempt() {
+        use serde_json::json;
+        use std::{os::unix::net::UnixListener, process::Command};
+
+        let root = tempfile::Builder::new()
+            .prefix("chill-r-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let storage = Storage::lock(root.path()).unwrap();
+        storage.write_admission(Admission::Paused).unwrap();
+        let mut scheduler = Scheduler::replay(storage, None).unwrap();
+
+        let expected = [
+            attempt_owner::Identity {
+                id: "a".repeat(32),
+                nonce: [1; 16],
+            },
+            attempt_owner::Identity {
+                id: "b".repeat(32),
+                nonce: [2; 16],
+            },
+        ];
+        for identity in &expected {
+            scheduler.owners.push(OwnerProcess {
+                child: Command::new("/usr/bin/true").spawn().unwrap(),
+                identity: attempt_owner::Identity {
+                    id: identity.id.clone(),
+                    nonce: identity.nonce,
+                },
+            });
+            // Keep the entry tracked to test retirement before the next owner sweep.
+            scheduler.owners.last_mut().unwrap().child.wait().unwrap();
+        }
+
+        let save_exit = |storage: &Storage, identity: &attempt_owner::Identity, nonce| {
+            let record: Record = serde_json::from_value(json!({
+                "fingerprint": "helper-retirement", "nonce": nonce,
+                "phase": {"Exited": {"outcome": {"Exit": 0}, "truncated": false}},
+            }))
+            .unwrap();
+            storage.write(&identity.id, &record).unwrap();
+        };
+        save_exit(&scheduler.storage, &expected[0], expected[0].nonce);
+        assert!(matches!(scheduler.retire().unwrap().reply, Reply::Error(_)));
+        save_exit(&scheduler.storage, &expected[1], [3; 16]);
+        assert!(matches!(scheduler.retire().unwrap().reply, Reply::Error(_)));
+
+        save_exit(&scheduler.storage, &expected[1], expected[1].nonce);
+        let socket = expected[1].socket(root.path());
+        let listener = UnixListener::bind(&socket).unwrap();
+        assert!(matches!(scheduler.retire().unwrap().reply, Reply::Error(_)));
+        drop(listener);
+        fs::remove_file(socket).unwrap();
+        assert!(matches!(
+            scheduler.retire().unwrap().reply,
+            Reply::Admission(Some(Admission::Retiring))
+        ));
+        assert_eq!(scheduler.owners.len(), 2);
     }
 
     #[test]

@@ -428,3 +428,68 @@ fn incident_validates_queue_privacy_before_claiming_no_records() {
     fs::set_permissions(&pressure, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(read(&mut command(&root_link))["observer"], "unavailable");
 }
+
+#[test]
+fn incident_job_is_read_only_and_rejects_non_key_arguments() {
+    let root = private_root();
+    let report = read(command(root.path()).args(["--job", FIRST]));
+    assert_eq!(report["observer"], "no_records");
+    #[cfg(target_os = "macos")]
+    assert_eq!(report["job_survivors"]["state"], "not-recorded");
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(report["job_survivors"]["state"], "unsupported");
+    assert_eq!(report["job_survivors"]["action"], "none");
+    assert!(fs::read_dir(root.path()).unwrap().next().is_none());
+
+    for args in [
+        vec!["--job", "../outside"],
+        vec!["--job", FIRST, "--attempt-report", "report.json"],
+    ] {
+        let output = command(root.path()).args(args).output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn incident_projects_only_retained_evidence_for_the_settled_nonce() {
+    let root = private_root();
+    let path = root.path().join(format!("{FIRST}.json"));
+    let nonce = [1u8; 16];
+    let observation = root.path().join(format!(
+        "observation.{FIRST}.01010101010101010101010101010101"
+    ));
+    let marker = [7u8; 32];
+    let evidence = json!({
+        "boot": {"host": marker, "boot": marker},
+        "truncated": false,
+        "ids": [{"pid": 42, "start_tvsec": 10, "start_tvusec": 0}],
+    });
+    let audit = json!({
+        "slot_occupied": false, "submitted_ms": 1, "finished_ms": 2,
+    });
+    let mut row =
+        json!({"fingerprint": "fixture", "phase": "Granted", "nonce": nonce, "audit": audit});
+    let query = || read(command(root.path()).args(["--job", FIRST]))["job_survivors"].clone();
+    let write_observation = |nonce| {
+        let bytes = json!([{"id": FIRST, "nonce": nonce}, evidence]).to_string();
+        fs::write(&observation, bytes).unwrap();
+        fs::set_permissions(&observation, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    write_observation(nonce);
+    fs::write(&path, row.to_string()).unwrap();
+    assert_eq!(query()["state"], "not-recorded");
+
+    row["phase"] = json!({"Exited": {"outcome": {"Exit": 0}, "truncated": false}});
+    fs::write(&path, row.to_string()).unwrap();
+    assert_eq!(query()["state"], "unknown-boot");
+    assert_eq!(query()["coverage"], json!({"recorded": 1, "current": null}));
+
+    write_observation([2; 16]);
+    assert_eq!(query()["state"], "unavailable");
+    write_observation(nonce);
+    row["audit"] = Value::Null;
+    fs::write(&path, row.to_string()).unwrap();
+    assert_eq!(query()["state"], "diagnostics-not-retained");
+}

@@ -43,6 +43,14 @@ impl OwnedGroup {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn observation_group(&self) -> Option<libc::pid_t> {
+        match &self.leader {
+            Leader::Owned(child) if observe_exit(child).is_ok() => Some(self.pgid),
+            _ => None,
+        }
+    }
+
     pub(super) fn status(&self) -> Status {
         let pid = self.pgid as u32;
         match (&self.leader, self.term) {
