@@ -18,6 +18,10 @@ requires an explicit directory. If a shell still exports
 `WORKSTATION_COORDINATOR_STATE_DIR`, the two settings must point to the same queue.
 Older scripts can keep using the earlier variable by itself.
 
+If the selected queue's control socket is missing or refuses the connection,
+`chill service status` exits 125 with empty stdout. Its stderr names the
+endpoint that did not accept the connection and includes the OS error.
+
 ## Try the experimental macOS pressure monitor
 
 Use a disposable queue and leave it empty. Run these commands from the

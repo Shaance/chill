@@ -1,5 +1,6 @@
 """Exercise the real LaunchAgent only on an ephemeral GitHub macOS runner."""
 import contextlib
+import errno
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import subprocess as sp
 import sys
 import tempfile
 
-from admission_pause import FAULT, PERSIST
+from admission_pause import ADMISSION_ERROR, FAULT, NO_LISTENER, PERSIST
 from launch_windows import build, replace_once
 from probe import require, until
 
@@ -398,6 +399,12 @@ def exercise(binary, injected, different_template, root, agents, target):
         print("PASS different template and wrong root refused, installed copy removed matching plist", flush=True)
         require(launch("print", target).returncode == 113 and not plist.exists()
                 and not installed_binary.exists(), "one managed installation artifact remains")
+        status = cli("service", "status")
+        endpoint = root / "control.sock"
+        require(status.returncode == 125 and status.stdout == "" and status.stderr in {
+            f'{ADMISSION_ERROR}{NO_LISTENER} "{endpoint}": {os.strerror(code)} (os error {code})\n'
+            for code in (errno.ENOENT, errno.ECONNREFUSED)
+        }, status)
         require(all((root / f"{key}.json").is_file() for key in (A, B, C, D))
                 and (root / f"{B}.out").read_text() == "B drained\n", "removal destroyed real history")
         with sp.Popen([binary, "serve"], cwd=root, env=env,

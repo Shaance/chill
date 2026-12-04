@@ -1,9 +1,12 @@
 """Exercise admission cut points and the fresh-submission guard in the real CLI."""
 
 from contextlib import contextmanager
+import errno
 import json
+import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -14,6 +17,8 @@ from probe import kill_wait, require, until
 A, B, C, D = (letter * 32 for letter in "abcd")
 DENIED = "service admission is paused; no request was accepted"
 IGNORED = "fresh request was accepted while admission was paused"
+ADMISSION_ERROR = "chill: service admission could not be confirmed: "
+NO_LISTENER = "no Chill service listener accepted the connection at"
 HOLD = ("/bin/sh", "-c", "touch a-started; i=0; "
         "while [ ! -e release ] && [ $i -lt 160 ]; do i=$((i+1)); /bin/sleep .05; done; "
         "printf first; printf diagnostic >&2; exit 7")
@@ -50,10 +55,10 @@ def fixture(client, server, root):
     options = dict(cwd=root, env={"CHILL_STATE_DIR": str(root)})
     daemon = None
 
-    def cli(*args, code=0, out=None, err=""):
+    def cli(*args, code=0, out=None, err="", stderr=None):
         result = subprocess.run([client, *args], **options, capture_output=True, text=True, timeout=5)
         require(result.returncode == code and (out is None or result.stdout == out)
-                and err in result.stderr, result)
+                and err in result.stderr and (stderr is None or result.stderr == stderr), result)
         return result.stdout
 
     def start():
@@ -96,8 +101,38 @@ def denied(cli, root, error=DENIED):
 
 
 def confirmed_state(binary, root):
-    with fixture(binary, binary, root) as (cli, start, stop, _):
+    with fixture(binary, binary, root) as (cli, start, stop, begin):
+        endpoint = root / "control.sock"
+        missing = f"{os.strerror(errno.ENOENT)} (os error {errno.ENOENT})\n"
+        refused = f"{os.strerror(errno.ECONNREFUSED)} (os error {errno.ECONNREFUSED})\n"
+        diagnostic = f'{ADMISSION_ERROR}{NO_LISTENER} "{endpoint}": '
+        cli("service", "status", code=125, out="", stderr=diagnostic + missing)
+        for action in ("pause", "resume"):
+            cli("service", action, code=125, out="", stderr=ADMISSION_ERROR + missing)
+
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.settimeout(2)
+            listener.bind(str(endpoint))
+            listener.listen()
+            status = begin("service", "status")
+            try:
+                peer, _ = listener.accept()
+                with peer, peer.makefile("rb") as request:
+                    peer.settimeout(2)
+                    require(json.loads(request.readline()) == {"Admission": None},
+                            "service status did not send its admission query")
+                out, err = status.communicate(timeout=5)
+                require((status.returncode, out, err) == (
+                    125, "", ADMISSION_ERROR + "incomplete or oversized control message\n"
+                ), (out, err))
+            finally:
+                kill_wait(status)
+
+        cli("service", "status", code=125, out="", stderr=diagnostic + refused)
+        require(endpoint.is_socket(), "status removed the stale control socket")
+
         start()
+        cli("service", "status", out="admission=open\n", stderr="")
         mode(cli, "pause", "paused")
         denied(cli, root)
         stop()
