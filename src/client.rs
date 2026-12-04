@@ -182,6 +182,7 @@ pub fn observe(root: &Path, args: &[OsString], waiting: bool) -> io::Result<i32>
         else {
             return Err(reply_error(reply));
         };
+        let audit = audit.as_deref();
         let description = if saving_result {
             "saving-result".to_owned()
         } else {
