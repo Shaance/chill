@@ -25,7 +25,7 @@ use crate::{
         WorkloadHistory, check_id,
     },
     recovery::BootEvidence,
-    storage::{PairedGrant, Record, Storage, random},
+    storage::{PairedGrant, Record, Storage, random_hex_id},
 };
 
 #[cfg(test)]
@@ -1212,7 +1212,7 @@ impl Scheduler {
             }
             Observation::Unavailable(status) => {
                 if hold.offer.is_none() {
-                    hold.offer = Some(format!("{:032x}", u128::from_be_bytes(random()?)));
+                    hold.offer = Some(random_hex_id()?);
                 }
                 hold.state = HolderState::Reported(status);
             }

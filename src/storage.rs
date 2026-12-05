@@ -175,6 +175,11 @@ pub fn random<const N: usize>() -> io::Result<[u8; N]> {
     Ok(bytes)
 }
 
+/// A 128-bit random identifier in the 32-lowercase-hex form `protocol::check_id` accepts.
+pub fn random_hex_id() -> io::Result<String> {
+    Ok(format!("{:032x}", u128::from_be_bytes(random()?)))
+}
+
 impl Storage {
     pub fn lock(root: &Path) -> io::Result<Self> {
         private_dir(root)?;
@@ -497,4 +502,14 @@ pub fn prune_output(root: &Path, directory: &File, id: &str) -> io::Result<()> {
         directory.sync_all()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn random_hex_id_is_a_valid_protocol_id() {
+        let id = super::random_hex_id().unwrap();
+        crate::protocol::check_id(&id).unwrap();
+        assert_ne!(id, super::random_hex_id().unwrap());
+    }
 }

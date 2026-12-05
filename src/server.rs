@@ -22,7 +22,7 @@ use crate::{
     overlap::Classifier,
     pressure_monitor::{INTERVAL_MS, QueueCounts},
     pressure_report,
-    protocol::{Reply, Request, Status, peer_credentials, read_frame, send_frame},
+    protocol::{Reply, Request, Status, peer::peer_credentials, read_frame, send_frame},
     scheduler::{Mail, Scheduler},
     storage::Storage,
 };

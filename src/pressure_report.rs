@@ -9,7 +9,7 @@ use std::{
 use crate::{
     host_memory::Sample,
     pressure_monitor::{Monitor, QueueCounts},
-    storage::{STAGING_PREFIX, private_dir, random, replace},
+    storage::{STAGING_PREFIX, private_dir, random_hex_id, replace},
 };
 
 pub const REPORT_PATH: &str = "pressure/monitor.json";
@@ -102,10 +102,7 @@ fn initialize(root: &Path) -> Result<(PathBuf, File, String), &'static str> {
     private_dir(report_directory).map_err(|_| "directory")?;
     let directory = File::open(report_directory).map_err(|_| "open")?;
     reclaim_staging(report_directory, &directory).map_err(|_| "directory")?;
-    let epoch = format!(
-        "{:032x}",
-        u128::from_be_bytes(random().map_err(|_| "entropy")?)
-    );
+    let epoch = random_hex_id().map_err(|_| "entropy")?;
     Ok((path, directory, epoch))
 }
 

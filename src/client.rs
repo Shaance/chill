@@ -18,7 +18,7 @@ use crate::{
         check_id, read_frame, send_frame,
     },
     server::{SOCKET, TIMEOUT},
-    storage::{private_dir, random},
+    storage::{private_dir, random_hex_id},
 };
 
 pub fn service(root: &Path, args: &[OsString]) -> io::Result<i32> {
@@ -71,7 +71,7 @@ pub fn submit(root: &Path, mut args: Vec<OsString>, run: bool) -> io::Result<i32
     };
     let keyless = start == 1;
     let id = if keyless {
-        format!("{:032x}", u128::from_be_bytes(random()?))
+        random_hex_id()?
     } else if args[0] == "--key-file" {
         let path = Path::new(&args[1]);
         let parent = path
@@ -81,10 +81,7 @@ pub fn submit(root: &Path, mut args: Vec<OsString>, run: bool) -> io::Result<i32
         let id = match read_key(path) {
             Ok(id) => id,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let id: String = random::<16>()?
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect();
+                let id = random_hex_id()?;
                 let mut draft = tempfile::NamedTempFile::new_in(parent)?;
                 writeln!(draft, "{id}")?;
                 draft.as_file().sync_all()?;

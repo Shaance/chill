@@ -24,7 +24,7 @@ use crate::{
     invalid,
     protocol::{
         Invocation, ObservedMemory, Outcome, Phase, Status, TermAttempt, check_id,
-        peer_credentials, read_frame, send_frame,
+        peer::peer_credentials, read_frame, send_frame,
     },
     storage::{self, SpawnPermit},
 };
