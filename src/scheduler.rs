@@ -751,12 +751,7 @@ impl Scheduler {
                     outcome,
                     cancel_requested,
                 },
-                _ => {
-                    let Reply::Job { status, .. } = self.response(id, &record, false)?.reply else {
-                        unreachable!("job responses contain status")
-                    };
-                    RecentStatus::Job(status)
-                }
+                _ => RecentStatus::Job(self.phase_status(id, &record)),
             };
             jobs.push(RecentJob {
                 id: id.to_owned(),
@@ -788,26 +783,12 @@ impl Scheduler {
                 .map(|release| Recovery::Released(Box::new(release))),
         };
         let status = match record.phase {
-            _ if cancellation_pending => Status::CancellationPending,
-            Phase::Queued => {
-                // The rename may have succeeded after a failed acceptance, but only a full sync
-                // admits the request to the live queue.
-                if self.waiting.iter().any(|job| job.id == id) {
-                    Status::Queued
-                } else {
-                    Status::AcceptanceUnknown
-                }
-            }
-            Phase::Cancelled => Status::Cancelled,
-            Phase::OwnerDeparted => Status::OwnerDeparted,
-            Phase::OwnerUnverified(error) => Status::OwnerUnverified(error),
-            Phase::Granted => holder.map_or(Status::LaunchUnknown, |hold| hold.state.status()),
             Phase::Exited {
                 outcome,
                 truncated,
                 incomplete,
                 cancel_requested,
-            } => {
+            } if !cancellation_pending => {
                 let files = if record.audit.is_some() {
                     self.storage.open_output(id)?
                 } else {
@@ -828,8 +809,7 @@ impl Scheduler {
                     cancel_requested,
                 }
             }
-            Phase::SpawnFailed(error) => Status::SpawnFailed(error),
-            Phase::Abandoned => Status::Abandoned,
+            _ => self.phase_status(id, record),
         };
         let lengths = match &output {
             Some([out, err]) => Some([out.metadata()?.len(), err.metadata()?.len()]),
@@ -885,6 +865,32 @@ impl Scheduler {
             },
             output,
         })
+    }
+
+    /// Projects every phase except an exited one, whose status depends on retained output.
+    fn phase_status(&self, id: &str, record: &Record) -> Status {
+        match record.phase {
+            _ if self.cancellation_pending.contains(id) => Status::CancellationPending,
+            Phase::Queued => {
+                // The rename may have succeeded after a failed acceptance, but only a full sync
+                // admits the request to the live queue.
+                if self.waiting.iter().any(|job| job.id == id) {
+                    Status::Queued
+                } else {
+                    Status::AcceptanceUnknown
+                }
+            }
+            Phase::Cancelled => Status::Cancelled,
+            Phase::OwnerDeparted => Status::OwnerDeparted,
+            Phase::OwnerUnverified(error) => Status::OwnerUnverified(error),
+            Phase::Granted => self
+                .holders
+                .get(id)
+                .map_or(Status::LaunchUnknown, |hold| hold.state.status()),
+            Phase::SpawnFailed(error) => Status::SpawnFailed(error),
+            Phase::Abandoned => Status::Abandoned,
+            Phase::Exited { .. } => unreachable!("callers project exited records"),
+        }
     }
 
     fn advance(&mut self) -> io::Result<()> {
@@ -1333,3 +1339,89 @@ mod first_grant_tests;
 
 #[cfg(test)]
 mod overlap_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn recent_projects_retained_non_exited_phases_like_keyed_responses() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let storage = Storage::lock(root.path()).unwrap();
+        let mut scheduler = Scheduler::replay(storage, None).unwrap();
+        let record = |phase, release| Record {
+            fingerprint: "phase-status-fixture".into(),
+            owner: None,
+            phase,
+            audit: None,
+            boot: None,
+            release,
+            release_boot: None,
+            nonce: Some([1; 16]),
+            paired_grant: None,
+        };
+        let released = Release {
+            origin: ReleaseOrigin::Operator {
+                offer: "f".repeat(32),
+                peer_uid: 0,
+            },
+            released_ms: 1,
+        };
+        let released_grant = "a".repeat(32);
+        let cases = [
+            (released_grant.clone(), Phase::Granted, Some(released)),
+            ("b".repeat(32), Phase::Cancelled, None),
+            ("c".repeat(32), Phase::Queued, None),
+            ("d".repeat(32), Phase::Queued, None),
+        ];
+        for (finished, (id, phase, release)) in (1..).zip(cases) {
+            scheduler
+                .storage
+                .write(&id, &record(phase, release))
+                .unwrap();
+            scheduler.history.remember(&scheduler.storage, id, finished);
+        }
+        scheduler.cancellation_pending.insert("d".repeat(32));
+
+        let Reply::Recent(jobs) = scheduler.recent().unwrap().reply else {
+            panic!("recent replies list jobs");
+        };
+        assert_eq!(jobs.len(), 4);
+        for job in &jobs {
+            let stored = scheduler.storage.read(&job.id).unwrap().unwrap();
+            let Reply::Job { status, .. } =
+                scheduler.response(&job.id, &stored, false).unwrap().reply
+            else {
+                panic!("keyed responses carry status");
+            };
+            assert_eq!(
+                serde_json::to_value(&job.status).unwrap(),
+                serde_json::json!({ "Job": serde_json::to_value(status).unwrap() }),
+            );
+        }
+        let status_of = |id: &str| {
+            let job = jobs.iter().find(|job| job.id == id).unwrap();
+            serde_json::to_value(&job.status).unwrap()
+        };
+        let granted = jobs.iter().find(|job| job.id == released_grant).unwrap();
+        assert!(granted.slot_released);
+        assert!(matches!(
+            granted.status,
+            RecentStatus::Job(Status::LaunchUnknown)
+        ));
+        assert_eq!(
+            status_of(&"b".repeat(32)),
+            serde_json::json!({"Job": "Cancelled"})
+        );
+        assert_eq!(
+            status_of(&"c".repeat(32)),
+            serde_json::json!({"Job": "AcceptanceUnknown"})
+        );
+        assert_eq!(
+            status_of(&"d".repeat(32)),
+            serde_json::json!({"Job": "CancellationPending"})
+        );
+    }
+}
