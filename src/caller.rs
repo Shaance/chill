@@ -7,7 +7,7 @@ use std::{
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use crate::protocol::socket_option;
+use crate::protocol::peer::socket_option;
 
 pub struct Caller {
     pub pid: u32,
@@ -43,7 +43,7 @@ impl Caller {
 
         // LOCAL_PEERTOKEN looks up the last peer PID. Require a fresh reply from
         // the same PID generation after registration to fence PID reuse.
-        let nonce = format!("{:032x}", u128::from_be_bytes(crate::storage::random()?));
+        let nonce = crate::storage::random_hex_id()?;
         send_frame(reader.get_mut(), &Reply::ConfirmCaller(nonce.clone()))?;
         if read_frame::<String>(reader)? != nonce
             || peer_generation(reader.get_ref())? != (pid, version)

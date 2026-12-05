@@ -5,6 +5,7 @@ mod execution;
 mod head_admission;
 mod history;
 mod host_memory;
+mod incident;
 mod overlap;
 mod pressure_monitor;
 mod pressure_report;
@@ -99,7 +100,7 @@ fn dispatch() -> io::Result<i32> {
         Some("run") => client::submit(&root, args, true),
         Some("wait") => client::observe(&root, &args, true),
         Some("status") => client::observe(&root, &args, false),
-        Some("incident") => pressure_report::incident(&root, &args),
+        Some("incident") => incident::incident(&root, &args),
         Some("cancel") => client::cancel(&root, &args),
         Some("release") => client::release(&root, &args),
         _ => Err(invalid(USAGE)),

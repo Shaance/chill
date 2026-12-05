@@ -19,7 +19,9 @@ use std::{
 use crate::{
     LEGACY_STATE_DIR, STATE_DIR, client, invalid,
     protocol::{
-        Admission, Reply, Request, peer_credentials, read_frame, send_frame, socket_option,
+        Admission, Reply, Request,
+        peer::{peer_credentials, socket_option},
+        read_frame, send_frame,
     },
     scheduler,
     server::SOCKET,
@@ -474,7 +476,7 @@ impl Package {
         // A dormant label may still start. Fence both a respawn and a
         // foreground daemon before checking grants and closing admission.
         let storage = Storage::lock(&self.root)?;
-        scheduler::retire_offline(&storage)?;
+        scheduler::startup::retire_offline(&storage)?;
         if loaded.is_some() {
             self.unload(lifecycle)?;
         }
