@@ -58,12 +58,12 @@ mod macos {
                 sidecar,
             },
         },
+        incident::{open_private_root, open_regular_child},
+        pressure_report::read_bounded_report,
         protocol::Phase,
         recovery::BootEvidence,
         storage::{Record, observation_name},
     };
-
-    use super::super::{open_private_root, open_regular_child, read_bounded_report};
 
     pub fn report(root: &Path, id: &str) -> Value {
         match read_report(root, id) {

@@ -260,7 +260,7 @@ def main():
         owner = copy / "src/execution/attempt_owner.rs"
         replace_once(owner, CONTROL_END, CONTROL_BARRIER)
         replace_once(owner, DISCARD, DISCARD_OBSERVED)
-        replace_once(copy / "src/pressure_report/survivors.rs", READ_RECHECK, READ_BARRIER)
+        replace_once(copy / "src/incident/survivors.rs", READ_RECHECK, READ_BARRIER)
         binary = build(copy, target=copy / "target")
         for mode in ("directory", "retained", "expired", "late-reserve", "retire"):
             run(binary, root / mode, mode)
